@@ -1,0 +1,56 @@
+# ===== Unity (unity_project) =====
+# 자동 생성 폴더 (Unity가 열 때마다 다시 만듦)
+unity_project/Library/
+unity_project/Temp/
+unity_project/Obj/
+unity_project/Logs/
+unity_project/UserSettings/
+unity_project/Build/
+unity_project/Builds/
+unity_project/MemoryCaptures/
+
+# IDE 자동 생성 프로젝트 파일
+unity_project/*.csproj
+unity_project/*.sln
+unity_project/*.unityproj
+unity_project/*.user
+unity_project/*.pidb
+unity_project/*.booproj
+unity_project/*.suo
+
+# 주의: .meta 파일과 ProjectSettings/, Packages/manifest.json, Packages/packages-lock.json 은 커밋해야 함
+
+# ===== ROS2 (ros2_ws) =====
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+__pycache__/
+*.pyc
+
+# ===== 데이터 (녹화·로그·측정 결과는 제외, 폴더 구조용 .gitkeep만 유지) =====
+data/**
+!data/**/.gitkeep
+
+# ===== OS / 에디터 =====
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 최상위 Unity 프로젝트 (Assets/ 가 루트에 있는 경우) =====
+Library/
+Temp/
+Obj/
+Logs/
+UserSettings/
+Build/
+Builds/
+MemoryCaptures/
+*.csproj
+*.sln
+*.unityproj
+*.user
+*.pidb
+*.booproj
+*.suo
