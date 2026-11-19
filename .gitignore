@@ -20,10 +20,10 @@ unity_project/*.suo
 
 # 주의: .meta 파일과 ProjectSettings/, Packages/manifest.json, Packages/packages-lock.json 은 커밋해야 함
 
-# ===== ROS2 (ros2_ws) =====
-fr5_ws/build/
-fr5_ws/install/
-fr5_ws/log/
+# ===== ROS2 (ros2run_ws) =====
+ros2run_ws/build/
+ros2run_ws/install/
+ros2run_ws/log/
 __pycache__/
 *.pyc
 

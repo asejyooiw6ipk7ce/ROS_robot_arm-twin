@@ -1,0 +1,258 @@
+{
+	"configurations" : 
+	[
+		{
+			"directories" : 
+			[
+				{
+					"build" : ".",
+					"childIndexes" : 
+					[
+						1,
+						2
+					],
+					"hasInstallRule" : true,
+					"jsonFile" : "directory-.-2e537a3ff016c5549ddc.json",
+					"minimumCMakeVersion" : 
+					{
+						"string" : "3.12"
+					},
+					"projectIndex" : 0,
+					"source" : ".",
+					"targetIndexes" : 
+					[
+						0,
+						1,
+						2,
+						3,
+						5,
+						6,
+						7,
+						8,
+						9,
+						10,
+						11,
+						12,
+						13,
+						14,
+						15,
+						17,
+						18
+					]
+				},
+				{
+					"build" : "fairino_msgs__py",
+					"jsonFile" : "directory-fairino_msgs__py-477c29861b475c497e48.json",
+					"minimumCMakeVersion" : 
+					{
+						"string" : "3.12"
+					},
+					"parentIndex" : 0,
+					"projectIndex" : 0,
+					"source" : "/home/ktel/ros2_ws/build/fairino_msgs/fairino_msgs__py",
+					"targetIndexes" : 
+					[
+						4
+					]
+				},
+				{
+					"build" : "fairino_msgs__rs",
+					"jsonFile" : "directory-fairino_msgs__rs-99cf84e9739161b39c39.json",
+					"minimumCMakeVersion" : 
+					{
+						"string" : "3.12"
+					},
+					"parentIndex" : 0,
+					"projectIndex" : 0,
+					"source" : "/home/ktel/ros2_ws/build/fairino_msgs/fairino_msgs__rs",
+					"targetIndexes" : 
+					[
+						16
+					]
+				}
+			],
+			"name" : "",
+			"projects" : 
+			[
+				{
+					"directoryIndexes" : 
+					[
+						0,
+						1,
+						2
+					],
+					"name" : "fairino_msgs",
+					"targetIndexes" : 
+					[
+						0,
+						1,
+						2,
+						3,
+						4,
+						5,
+						6,
+						7,
+						8,
+						9,
+						10,
+						11,
+						12,
+						13,
+						14,
+						15,
+						16,
+						17,
+						18
+					]
+				}
+			],
+			"targets" : 
+			[
+				{
+					"directoryIndex" : 0,
+					"id" : "ament_cmake_python_build_fairino_msgs_egg::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-ament_cmake_python_build_fairino_msgs_egg-2c7e66806695103b069b.json",
+					"name" : "ament_cmake_python_build_fairino_msgs_egg",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "ament_cmake_python_copy_fairino_msgs::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-ament_cmake_python_copy_fairino_msgs-31b2e2bc54c890a477bf.json",
+					"name" : "ament_cmake_python_copy_fairino_msgs",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs-ae67c7c532623dce91fb.json",
+					"name" : "fairino_msgs",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__cpp::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__cpp-1dc06fb2a5c9eb269c50.json",
+					"name" : "fairino_msgs__cpp",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 1,
+					"id" : "fairino_msgs__py::@25453163a3a67f3cdab9",
+					"jsonFile" : "target-fairino_msgs__py-cb085d500353a6141c88.json",
+					"name" : "fairino_msgs__py",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_generator_c::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_generator_c-fc4fc9e4a626897fc3c2.json",
+					"name" : "fairino_msgs__rosidl_generator_c",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_generator_py::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_generator_py-c26265cad80c653e6ff7.json",
+					"name" : "fairino_msgs__rosidl_generator_py",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_c::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_c-cdb6cfdb19401b0b6284.json",
+					"name" : "fairino_msgs__rosidl_typesupport_c",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_c__pyext::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_c__pyext-6c0821e7e57224279653.json",
+					"name" : "fairino_msgs__rosidl_typesupport_c__pyext",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_cpp::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_cpp-dbe6a16c3769b86239fb.json",
+					"name" : "fairino_msgs__rosidl_typesupport_cpp",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_fastrtps_c::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_fastrtps_c-e2c8614b259243366ab6.json",
+					"name" : "fairino_msgs__rosidl_typesupport_fastrtps_c",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_fastrtps_c__pyext::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_fastrtps_c__pyext-62525773bb73efcd2961.json",
+					"name" : "fairino_msgs__rosidl_typesupport_fastrtps_c__pyext",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_fastrtps_cpp::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_fastrtps_cpp-9973f2b13e07c815f38d.json",
+					"name" : "fairino_msgs__rosidl_typesupport_fastrtps_cpp",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_introspection_c::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_introspection_c-c3ca0598dcb1e1c19b1b.json",
+					"name" : "fairino_msgs__rosidl_typesupport_introspection_c",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_introspection_c__pyext::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_introspection_c__pyext-26e7816a65c6e0b72cb3.json",
+					"name" : "fairino_msgs__rosidl_typesupport_introspection_c__pyext",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs__rosidl_typesupport_introspection_cpp::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs__rosidl_typesupport_introspection_cpp-1d1103861995b1006967.json",
+					"name" : "fairino_msgs__rosidl_typesupport_introspection_cpp",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 2,
+					"id" : "fairino_msgs__rs::@256cae1b81b2f65bcd4f",
+					"jsonFile" : "target-fairino_msgs__rs-39802fb46e0f0d59cbae.json",
+					"name" : "fairino_msgs__rs",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "fairino_msgs_uninstall::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-fairino_msgs_uninstall-87ad829fb4b0e13d7a7c.json",
+					"name" : "fairino_msgs_uninstall",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "uninstall::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-uninstall-d9f422f54372507132dc.json",
+					"name" : "uninstall",
+					"projectIndex" : 0
+				}
+			]
+		}
+	],
+	"kind" : "codemodel",
+	"paths" : 
+	{
+		"build" : "/home/ktel/ros2_ws/build/fairino_msgs",
+		"source" : "/home/ktel/ros2_ws/src/frcobot_ros2/fairino_msgs"
+	},
+	"version" : 
+	{
+		"major" : 2,
+		"minor" : 3
+	}
+}

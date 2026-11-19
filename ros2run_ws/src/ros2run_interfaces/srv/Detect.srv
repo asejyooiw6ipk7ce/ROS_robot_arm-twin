@@ -1,0 +1,9 @@
+uint8 PICK=1
+uint8 PALLET=2
+uint8 scene
+---
+bool success                   # false: 카메라나 처리 실패. true + 빈 배열: 검출 대상 없음
+string message
+DetectedObject3D[] blocks      # scene=PICK일 때 채움
+DetectedPallet[] pallets       # scene=PALLET일 때 채움
+builtin_interfaces/Time stamp  # 마지막 프레임 시각

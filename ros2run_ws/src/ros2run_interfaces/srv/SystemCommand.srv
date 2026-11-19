@@ -1,0 +1,11 @@
+uint8 START=1
+# 2(PAUSE), 3(RESUME) 삭제. 번호 재사용 금지
+uint8 STOP=4
+uint8 HOME=5
+uint8 RESET=6
+uint8 MANUAL=7  # 선택 (FR-UI-07)
+uint8 cmd
+string param    # MANUAL에서만 사용 (JSON, 스키마 TBD). 그 외에는 빈 문자열
+---
+bool accepted   # 전이표·가드를 통과해 접수했는지. task의 수락 여부는 SystemStatus로 알림
+string message  # 거부 사유
