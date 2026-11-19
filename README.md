@@ -1,0 +1,2 @@
+# ros2run_main_project_03
+Ros2Run팀의 Fairino FR5 매니퓰레이터 프로젝트 진행에 사용되는 저장소입니다.
