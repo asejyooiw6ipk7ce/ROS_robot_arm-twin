@@ -1,4 +1,4 @@
-# twin_msgs
+# fr5_interfaces
 
 공용 메시지 정의 (팀 합의 결과물). **공동 영역**: 변경 시 모두에게 알리고 `docs/interface.md` 와 함께 수정합니다.
 

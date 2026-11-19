@@ -1,4 +1,4 @@
-# vision
+# fr5_perception
 
 조각·ArUco 인식 및 좌표 발행 (**카메라팀 영역, 변경 가능**).
 
