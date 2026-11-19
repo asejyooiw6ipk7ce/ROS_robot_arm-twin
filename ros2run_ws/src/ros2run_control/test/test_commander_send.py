@@ -26,6 +26,12 @@ class FakeClient:
 
     def call_async(self, req):
         """Record cmd_str and return a Future resolved by handler."""
+        # handler(cmd_str)의 반환값에 따라 Future 상태를 결정한다:
+        #   - 함수(callable)  : fut를 넘겨 직접 제어 (예: 타이머로 나중에 완료 → 지연 응답)
+        #   - 예외 객체       : fut.set_exception → 전송 계층 오류 흉내
+        #   - None            : 아무것도 안 함 → 영원히 미완료(타임아웃 시험용)
+        #   - 그 외           : fut.set_result → 즉시 응답
+        # rclpy Future 대신 concurrent.futures.Future를 쓰지만 사용 메서드는 동일하다.
         self.commands.append(req.cmd_str)
         fut: Future = Future()
         outcome = self._handler(req.cmd_str)
@@ -55,6 +61,7 @@ class FakeLogger:
 
 
 def _make_commander(handler=None, logger=None, **kwargs):
+    # fairino_msgs 없이 돌도록 Request를 SimpleNamespace로 대체해 주입
     client = FakeClient(handler=handler)
     commander = FairinoCommander(
         client,
@@ -82,6 +89,7 @@ def test_send_immediate_success_and_logging():
 
 def test_send_delayed_completion_via_background_thread():
     """Verify send waits on Event until callback fires from another thread."""
+    # 20ms 뒤 다른 스레드에서 응답 완료 → 실제 executor 스레드가 응답을 넣는 상황 재현
     def delayed(fut):
         timer = threading.Timer(
             0.02,
@@ -161,6 +169,7 @@ def test_register_cart_rejects_invalid_pose_without_sending(bad_pose):
 
 def test_register_cart_failure_does_not_record_slot():
     """Verify failed CARTPoint send leaves slot registry clean."""
+    # 첫 등록이 실패하면 1번 슬롯이 기록되지 않아야 하므로, 다음 등록이 다시 CART1을 받는다
     def handler(cmd_str):
         if cmd_str == 'CARTPoint(1,0,0,0,0,0,0)':
             return SimpleNamespace(cmd_res='-1')
