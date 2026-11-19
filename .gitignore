@@ -142,3 +142,8 @@ AGENTS.override.md
 .aiignore
 .aiexclude
 .mcp.json
+
+# ===== fr5_external_ws colcon 산출물 =====
+fr5_external_ws/build/
+fr5_external_ws/install/
+fr5_external_ws/log/
