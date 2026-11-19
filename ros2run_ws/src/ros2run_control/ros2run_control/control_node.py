@@ -7,16 +7,17 @@
 # 조합해 FR5 로봇 이동 및 그리퍼 동작을 수행한다.
 #   - 실행 모델: MoveTo/Gripper가 도착 대기(ArrivalWaiter.wait)로 블로킹되는 동안에도
 #     /nonrt_state_data 구독 콜백, Stop 서비스, RemoteCmdInterface 클라이언트 응답이
-#     막히지 않도록 MultiThreadedExecutor와 3개의 CallbackGroup으로 분리한다.
+#     막히지 않도록 MultiThreadedExecutor와 4개의 CallbackGroup으로 분리한다.
 
 import math
-from typing import Optional
+import time
+from typing import Any, Optional
 
 from fairino_msgs.msg import RobotNonrtState
 from fairino_msgs.srv import RemoteCmdInterface
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from ros2run_interfaces.srv import Gripper, MoveTo, Recover, Stop
 
@@ -55,9 +56,9 @@ class ControlNode(Node):
     #    - 서비스 콜백 안에서 FairinoCommander.send()가 Event.wait()로 대기할 때
     #      응답 콜백이 별도 스레드에서 처리되도록 보장한다.
 
-    def __init__(self, *, auto_init: bool = True) -> None:
+    def __init__(self, *, auto_init: bool = True, **kwargs: Any) -> None:
         """Initialize ControlNode, parameters, components, and ROS interfaces."""
-        super().__init__('control_node')
+        super().__init__('control_node', **kwargs)
 
         # config/control.yaml과 1:1 대응하는 파라미터 선언
         z_min = float(self.declare_parameter('z_min', 50.0).value)
@@ -94,8 +95,24 @@ class ControlNode(Node):
             self.declare_parameter('arrival_n_stable', 3).value
         )
 
+        self._validate_params(tool_id, user_id, gripper_index)
+
         self._latest_state: Optional[RobotNonrtState] = None
-        self._stop_requested = False
+        self._stop_seq = 0
+        self._move_stop_seq = 0
+        self._shutting_down = False
+        self._last_init_error = ''
+        self._services_registered = False
+        self._init_timer = None
+
+        # 파라미터 검증(MotionGuard, ArrivalWaiter 포함)을 마친 뒤 ROS 인터페이스를 생성한다
+        self._guard = MotionGuard(z_min=z_min, xy_bounds=xy_bounds)
+        self._waiter = ArrivalWaiter(
+            tol=arrival_tol,
+            n_stable=arrival_n_stable,
+            state_getter=lambda: self._latest_state,
+            stop_checker=self._is_move_stopped,
+        )
 
         self._motion_group = MutuallyExclusiveCallbackGroup()
         self._control_group = MutuallyExclusiveCallbackGroup()
@@ -107,21 +124,12 @@ class ControlNode(Node):
             CMD_SERVICE,
             callback_group=self._client_group,
         )
-
-        # 다이어그램의 3개 합성 부품(MotionGuard, FairinoCommander, ArrivalWaiter) 생성
-        self._guard = MotionGuard(z_min=z_min, xy_bounds=xy_bounds)
         self._cmd = FairinoCommander(
             self._client,
             logger=self.get_logger(),
             tool_id=tool_id,
             user_id=user_id,
             gripper_index=gripper_index,
-        )
-        self._waiter = ArrivalWaiter(
-            tol=arrival_tol,
-            n_stable=arrival_n_stable,
-            state_getter=lambda: self._latest_state,
-            stop_checker=lambda: self._stop_requested,
         )
 
         self.create_subscription(
@@ -132,6 +140,66 @@ class ControlNode(Node):
             callback_group=self._state_group,
         )
 
+        if auto_init:
+            # executor.spin() 시작 후 _client_group 응답이 처리되는 상태에서 초기화한 뒤
+            # 서비스를 공개해 TaskManager가 초기화 전 MoveTo를 호출하는 경합을 막는다.
+            self._init_timer = self.create_timer(
+                0.01,
+                self._on_startup_init,
+                callback_group=self._control_group,
+            )
+        else:
+            self._register_services()
+
+    def _validate_params(
+        self, tool_id: int, user_id: int, gripper_index: int
+    ) -> None:
+        """Validate scalar configuration parameters declared on startup."""
+        if not (
+            math.isfinite(self._fixed_rx) and math.isfinite(self._fixed_ry)
+        ):
+            raise ValueError(
+                f'fixed_rx and fixed_ry must be finite, '
+                f'got ({self._fixed_rx}, {self._fixed_ry})'
+            )
+        if (
+            not math.isfinite(self._default_speed)
+            or not (1.0 <= self._default_speed <= 100.0)
+        ):
+            raise ValueError(
+                f'default_speed must be in [1, 100], got {self._default_speed}'
+            )
+        if (
+            not math.isfinite(self._default_timeout_s)
+            or self._default_timeout_s <= 0.0
+        ):
+            raise ValueError(
+                f'default_timeout_s must be > 0, got {self._default_timeout_s}'
+            )
+        if tool_id < 0 or user_id < 0:
+            raise ValueError(
+                f'tool_id and user_id must be >= 0, got ({tool_id}, {user_id})'
+            )
+        if not (1 <= self._global_speed <= 100):
+            raise ValueError(
+                f'global_speed must be in [1, 100], got {self._global_speed}'
+            )
+        if gripper_index < 1:
+            raise ValueError(
+                f'gripper_index must be >= 1, got {gripper_index}'
+            )
+        if not (
+            0 <= self._gripper_open_pos <= 100
+            and 0 <= self._gripper_close_pos <= 100
+        ):
+            raise ValueError(
+                'gripper_open_pos and gripper_close_pos must be in [0, 100]'
+            )
+
+    def _register_services(self) -> None:
+        """Advertise ROS control services once."""
+        if self._services_registered:
+            return
         self.create_service(
             MoveTo,
             MOVE_TO_SRV,
@@ -156,9 +224,39 @@ class ControlNode(Node):
             self.on_recover,
             callback_group=self._control_group,
         )
+        self._services_registered = True
 
-        if auto_init:
+    def _on_startup_init(self) -> None:
+        """Run startup init once on spin start, then expose control services."""
+        if self._init_timer is not None:
+            self._init_timer.cancel()
+            self._init_timer = None
+        if self._services_registered:
+            return
+        try:
             self._init_robot()
+        finally:
+            if rclpy.ok() and not self._shutting_down:
+                self._register_services()
+
+    def request_shutdown(self) -> None:
+        """Signal any waiting arrival loop to abort cleanly before executor shutdown."""
+        self._shutting_down = True
+
+    def _is_move_stopped(self) -> bool:
+        """Return True if a stop or node shutdown interrupted the active move."""
+        return (
+            self._stop_seq != self._move_stop_seq
+            or self._shutting_down
+            or not rclpy.ok()
+        )
+
+    def _try_stop(self) -> None:
+        """Send best-effort StopMotion without raising on failure."""
+        try:
+            self._cmd.stop()
+        except FR5Error:
+            pass
 
     def _on_state(self, msg: RobotNonrtState) -> None:
         """Update cached RobotNonrtState message from subscription."""
@@ -168,7 +266,9 @@ class ControlNode(Node):
         """Enable robot in auto mode, set global speed, and activate gripper."""
         # command_server가 아직 안 떠 있을 수 있으므로 짧게 대기 후 없으면 경고만 남김
         # (이후 command_server 기동 뒤 Recover 서비스로 재초기화 가능)
+        self._last_init_error = ''
         if not self._client.wait_for_service(timeout_sec=2.0):
+            self._last_init_error = f'Service {CMD_SERVICE} unavailable'
             self.get_logger().warning(
                 f'Service {CMD_SERVICE} unavailable at init; '
                 f'call {RECOVER_SRV} when ready'
@@ -179,6 +279,7 @@ class ControlNode(Node):
             self._cmd.enable(global_speed=self._global_speed)
             self._cmd.act_gripper()
         except FR5Error as exc:
+            self._last_init_error = str(exc)
             self.get_logger().error(f'Robot init failed: {exc}')
             return False
 
@@ -208,20 +309,31 @@ class ControlNode(Node):
             return res
 
         raw_speed = float(req.speed)
-        speed_val = self._default_speed if raw_speed <= 0.0 else raw_speed
-        if not math.isfinite(speed_val) or not (1.0 <= speed_val <= 100.0):
+        if not math.isfinite(raw_speed) or raw_speed < 0.0:
+            res.result_code = MoveTo.Response.REJECTED
+            res.message = f'Invalid speed (%): {req.speed}'
+            return res
+        speed_val = self._default_speed if raw_speed == 0.0 else raw_speed
+        if not (1.0 <= speed_val <= 100.0):
             res.result_code = MoveTo.Response.REJECTED
             res.message = f'Invalid speed (%): {req.speed}'
             return res
         speed = int(round(speed_val))
 
         raw_timeout = float(req.timeout_s)
+        if not math.isfinite(raw_timeout) or raw_timeout < 0.0:
+            res.result_code = MoveTo.Response.REJECTED
+            res.message = f'Invalid timeout_s: {req.timeout_s}'
+            return res
         timeout = (
-            self._default_timeout_s if raw_timeout <= 0.0 else raw_timeout
+            self._default_timeout_s if raw_timeout == 0.0 else raw_timeout
         )
 
-        # 새 이동 시작 전 이전 stop 플래그 해제
-        self._stop_requested = False
+        # 이번 이동 시작 시점의 stop 시퀀스를 스냅샷(on_recover와 독립 유지)
+        start_stop_seq = self._stop_seq
+        self._move_stop_seq = start_stop_seq
+        deadline = time.monotonic() + timeout
+        move_dispatched = False
         pose_6d = (
             target[0],
             target[1],
@@ -232,17 +344,27 @@ class ControlNode(Node):
         )
 
         try:
-            cart_ref = self._cmd.register_cart('target', pose_6d)
-            # register_cart() 대기 도중 on_stop이 호출되었으면 이동 명령을 보내지 않고 중단
-            if self._stop_requested:
+            cart_ref = self._cmd.register_cart(
+                'target', pose_6d, timeout=min(10.0, timeout)
+            )
+            # register_cart() 대기 도중 stop 또는 종료가 들어왔으면 이동 명령 없이 중단
+            if self._stop_seq != start_stop_seq or self._shutting_down:
                 res.result_code = MoveTo.Response.STOPPED
                 res.message = 'Stopped'
                 return res
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                res.result_code = MoveTo.Response.TIMEOUT
+                res.message = f'MoveTo timeout ({timeout}s)'
+                return res
+            move_dispatched = True
             if mode == MoveTo.Request.MODE_L:
-                self._cmd.move_l(cart_ref, speed)
+                self._cmd.move_l(cart_ref, speed, timeout=remaining)
             else:
-                self._cmd.move_j(cart_ref, speed)
+                self._cmd.move_j(cart_ref, speed, timeout=remaining)
         except FR5TimeoutError as exc:
+            if move_dispatched:
+                self._try_stop()
             res.result_code = MoveTo.Response.TIMEOUT
             res.message = str(exc)
             return res
@@ -251,7 +373,15 @@ class ControlNode(Node):
             res.message = str(exc)
             return res
 
-        wait_code = self._waiter.wait(target, timeout)
+        # MoveJ/L 송신 직전·직후 창에 on_stop이 끼어들었으면 후속 정지를 전송하고 STOPPED 반환
+        if self._stop_seq != start_stop_seq or self._shutting_down:
+            self._try_stop()
+            res.result_code = MoveTo.Response.STOPPED
+            res.message = 'Stopped'
+            return res
+
+        remaining = max(0.0, deadline - time.monotonic())
+        wait_code = self._waiter.wait(target, remaining)
         res.result_code = wait_code
         if wait_code == WAIT_OK:
             res.message = 'Arrived'
@@ -259,10 +389,7 @@ class ControlNode(Node):
             res.message = 'Stopped'
         else:
             # 도착 대기 타임아웃 시 로봇이 계속 움직이지 않도록 정지 명령을 시도(실패 무시)
-            try:
-                self._cmd.stop()
-            except FR5Error:
-                pass
+            self._try_stop()
             res.message = f'Arrival timeout ({timeout}s)'
         return res
 
@@ -283,22 +410,28 @@ class ControlNode(Node):
             return res
 
         raw_pos = float(req.pos)
-        if raw_pos <= 0.0:
+        if not math.isfinite(raw_pos) or raw_pos < 0.0 or raw_pos > 100.0:
+            res.result_code = Gripper.Response.FAILED
+            res.grip_state = Gripper.Response.GRIP_UNKNOWN
+            res.message = f'Invalid gripper pos: {req.pos}'
+            return res
+        if raw_pos == 0.0:
             pos = (
                 self._gripper_open_pos
                 if cmd == Gripper.Request.OPEN
                 else self._gripper_close_pos
             )
-        elif not math.isfinite(raw_pos) or raw_pos > 100.0:
-            res.result_code = Gripper.Response.FAILED
-            res.grip_state = Gripper.Response.GRIP_UNKNOWN
-            res.message = f'Invalid gripper pos: {req.pos}'
-            return res
         else:
             pos = int(round(raw_pos))
 
+        start_stop_seq = self._stop_seq
         try:
             self._cmd.move_gripper(pos)
+            if self._stop_seq != start_stop_seq or self._shutting_down:
+                res.result_code = Gripper.Response.STOPPED
+                res.grip_state = Gripper.Response.GRIP_UNKNOWN
+                res.message = 'Stopped'
+                return res
             if cmd == Gripper.Request.OPEN:
                 res.result_code = Gripper.Response.OK
                 res.grip_state = Gripper.Response.GRIP_OPEN
@@ -345,8 +478,8 @@ class ControlNode(Node):
         if res is None:
             res = Stop.Response()
 
-        # 진행 중인 ArrivalWaiter.wait() 루프가 즉시 WAIT_STOPPED로 빠져나오도록 플래그부터 설정
-        self._stop_requested = True
+        # 진행 중인 ArrivalWaiter.wait() 루프 및 송신 경계 체크가 즉시 중단되도록 시퀀스 증가
+        self._stop_seq += 1
         try:
             self._cmd.stop()
             res.result_code = Stop.Response.OK
@@ -366,7 +499,11 @@ class ControlNode(Node):
         if res is None:
             res = Recover.Response()
 
-        self._stop_requested = False
+        if not self._client.wait_for_service(timeout_sec=2.0):
+            res.result_code = Recover.Response.FAILED
+            res.message = f'Service {CMD_SERVICE} unavailable'
+            return res
+
         try:
             self._cmd.reset_errors()
         except FR5Error as exc:
@@ -376,7 +513,9 @@ class ControlNode(Node):
 
         if not self._init_robot():
             res.result_code = Recover.Response.FAILED
-            res.message = 'Robot re-initialization failed'
+            res.message = (
+                self._last_init_error or 'Robot re-initialization failed'
+            )
             return res
 
         res.result_code = Recover.Response.OK
@@ -394,9 +533,11 @@ def main(args: Optional[list[str]] = None) -> None:
         executor = MultiThreadedExecutor(num_threads=4)
         executor.add_node(node)
         executor.spin()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        if node is not None:
+            node.request_shutdown()
         if executor is not None:
             executor.shutdown()
         if node is not None:

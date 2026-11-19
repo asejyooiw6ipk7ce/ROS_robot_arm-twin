@@ -1,5 +1,6 @@
 """Unit tests for ArrivalWaiter."""
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -167,3 +168,30 @@ def test_timeout_when_no_or_malformed_messages_received():
     )
 
     assert waiter.wait([100.0, 200.0, 300.0, 45.0], timeout=0.3) == WAIT_TIMEOUT
+
+
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        {'tol': 0.0},
+        {'tol': -1.0},
+        {'tol': math.nan},
+        {'n_stable': 0},
+        {'poll_interval': 0.0},
+        {'poll_interval': math.inf},
+    ],
+)
+def test_init_rejects_invalid_parameters(kwargs):
+    """Verify ArrivalWaiter rejects non-positive or non-finite parameters."""
+    with pytest.raises(ValueError):
+        ArrivalWaiter(**kwargs)
+
+
+@pytest.mark.parametrize('bad_timeout', [-0.1, math.nan, math.inf])
+def test_wait_rejects_invalid_timeout(bad_timeout):
+    """Verify wait raises ValueError for negative or non-finite timeout."""
+    clock = FakeClock()
+    waiter = ArrivalWaiter(clock=clock, sleep_fn=clock.advance)
+
+    with pytest.raises(ValueError):
+        waiter.wait([100.0, 200.0, 300.0, 45.0], timeout=bad_timeout)

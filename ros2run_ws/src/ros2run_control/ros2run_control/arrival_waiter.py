@@ -10,6 +10,7 @@
 #   - 반환 코드는 MoveTo.srv의 result_code 상수(OK=0, STOPPED=1, TIMEOUT=3)와 일치한다.
 
 from collections.abc import Callable, Sequence
+import math
 import time
 from typing import Any, Optional
 
@@ -73,18 +74,34 @@ class ArrivalWaiter:
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         """Initialize ArrivalWaiter with tolerance, stability count, and callbacks."""
-        self._tol = float(tol)
-        self._n_stable = int(n_stable)
+        tol_val = float(tol)
+        if not math.isfinite(tol_val) or tol_val <= 0.0:
+            raise ValueError(f'tol must be finite and > 0, got {tol!r}')
+        n_stable_val = int(n_stable)
+        if n_stable_val < 1:
+            raise ValueError(f'n_stable must be >= 1, got {n_stable!r}')
+        poll_val = float(poll_interval)
+        if not math.isfinite(poll_val) or poll_val <= 0.0:
+            raise ValueError(
+                f'poll_interval must be finite and > 0, got {poll_interval!r}'
+            )
+
+        self._tol = tol_val
+        self._n_stable = n_stable_val
         self._state_getter = state_getter or (lambda: None)
         self._stop_checker = stop_checker
-        self._poll_interval = float(poll_interval)
+        self._poll_interval = poll_val
         self._clock = clock
         self._sleep = sleep_fn
 
     def wait(self, target: Sequence[float], timeout: float) -> int:
         """Wait for target arrival and return WAIT_OK, WAIT_STOPPED, or WAIT_TIMEOUT."""
+        timeout_val = float(timeout)
+        if not math.isfinite(timeout_val) or timeout_val < 0.0:
+            raise ValueError(f'Invalid timeout: {timeout!r}')
+
         goal = [float(v) for v in target]
-        deadline = float(self._clock()) + float(timeout)
+        deadline = float(self._clock()) + timeout_val
         stable = 0
         last_msg: Any = None
 

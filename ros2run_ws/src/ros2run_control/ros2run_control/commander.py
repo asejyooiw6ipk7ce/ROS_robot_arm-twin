@@ -63,12 +63,11 @@ def _format_number(value: float) -> str:
     # NaN/inf는 로봇 좌표로 보내면 안 되므로 서비스 호출 전에 차단
     if not math.isfinite(val):
         raise ValueError(f'Non-finite numeric value: {value!r}')
-    # -0.0 같은 값이 '-0'으로 나가지 않도록 0으로 정규화
-    # (주의: -1e-8처럼 6자리 반올림 시 0이 되는 작은 음수는 여전히 '-0'이 된다)
+    # -0.0이나 -1e-8처럼 6자리 반올림 시 0이 되는 값이 '-0'으로 나가지 않도록 정규화
     if abs(val) < 1e-12:
         val = 0.0
     text = f'{val:.6f}'.rstrip('0').rstrip('.')
-    return text if text and text != '-' else '0'
+    return '0' if text in ('', '-0') else text
 
 
 def _default_request_factory() -> Any:

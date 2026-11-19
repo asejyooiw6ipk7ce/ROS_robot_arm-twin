@@ -149,6 +149,16 @@ def test_register_cart_sequential_slots_overwrite_and_number_format():
     ]
 
 
+def test_register_cart_normalizes_small_negative_zero():
+    """Verify -1e-8 rounding to zero formats as '0' instead of '-0'."""
+    cmd, client = _make_commander()
+
+    ref = cmd.register_cart('target', [-1e-8, -0.0, 100.0, 180.0, 0.0, -1e-9])
+
+    assert ref == 'CART1'
+    assert client.commands == ['CARTPoint(1,0,0,100,180,0,0)']
+
+
 @pytest.mark.parametrize(
     'bad_pose',
     [

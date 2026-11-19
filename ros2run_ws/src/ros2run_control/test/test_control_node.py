@@ -1,14 +1,27 @@
 """Unit and integration tests for ControlNode service handlers."""
 
 from concurrent.futures import Future
+import math
+import threading
+import time
 from types import SimpleNamespace
 
 from fairino_msgs.msg import RobotNonrtState
+from fairino_msgs.srv import RemoteCmdInterface
 import pytest
 import rclpy
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.parameter import Parameter
 from ros2run_interfaces.srv import Gripper, MoveTo, Recover, Stop
 
-from ros2run_control.control_node import ControlNode
+from ros2run_control.control_node import (
+    CMD_SERVICE,
+    ControlNode,
+    MOVE_TO_SRV,
+    STATE_TOPIC,
+    STOP_SRV,
+)
 
 
 class FakeCmdClient:
@@ -212,12 +225,13 @@ def test_stop_interrupts_move_to_and_sends_stop_motion():
 
 
 def test_stop_during_register_cart_skips_move_command():
-    """Verify stop requested during CARTPoint registration prevents MoveJ/L send."""
+    """Verify stop called during CARTPoint registration skips MoveJ/L send."""
     node, client = _make_node()
     try:
         def handler(cmd_str):
             if cmd_str.startswith('CARTPoint('):
-                node._stop_requested = True
+                stop_res = node.on_stop(Stop.Request())
+                assert stop_res.result_code == Stop.Response.OK
             return SimpleNamespace(cmd_res='0')
 
         client._handler = handler
@@ -233,7 +247,173 @@ def test_stop_during_register_cart_skips_move_command():
         res = node.on_move_to(req)
 
         assert res.result_code == MoveTo.Response.STOPPED
+        assert client.commands == [
+            'CARTPoint(1,150,-100,200,180,0,30)',
+            'StopMotion()',
+        ]
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize(
+    'speed, timeout_s',
+    [
+        (-1.0, 5.0),
+        (math.nan, 5.0),
+        (math.inf, 5.0),
+        (101.0, 5.0),
+        (0.5, 5.0),
+        (10.0, -0.5),
+        (10.0, math.nan),
+        (10.0, math.inf),
+    ],
+)
+def test_move_to_rejects_invalid_speed_and_timeout(speed, timeout_s):
+    """Verify MoveTo rejects negative, non-finite, or out-of-range inputs."""
+    node, client = _make_node()
+    try:
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=speed,
+            timeout_s=timeout_s,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.REJECTED
+        assert client.commands == []
+    finally:
+        node.destroy_node()
+
+
+def test_move_to_send_timeout_uses_remaining_budget_and_stops():
+    """Verify MoveL timeout respects request timeout_s and sends StopMotion."""
+    def handler(cmd_str):
+        if cmd_str.startswith('MoveL('):
+            return None
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
+    try:
+        t0 = time.monotonic()
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=0.05,
+        )
+        res = node.on_move_to(req)
+        elapsed = time.monotonic() - t0
+
+        assert res.result_code == MoveTo.Response.TIMEOUT
+        assert elapsed < 0.5
+        assert client.commands == [
+            'CARTPoint(1,150,-100,200,180,0,30)',
+            'MoveL(CART1,10,0,0)',
+            'StopMotion()',
+        ]
+    finally:
+        node.destroy_node()
+
+
+def test_move_to_register_cart_timeout_skips_stop_command():
+    """Verify CARTPoint timeout returns TIMEOUT without sending StopMotion."""
+    def handler(cmd_str):
+        if cmd_str.startswith('CARTPoint('):
+            return None
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
+    try:
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=0.05,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.TIMEOUT
         assert client.commands == ['CARTPoint(1,150,-100,200,180,0,30)']
+    finally:
+        node.destroy_node()
+
+
+def test_stop_during_move_dispatch_sends_followup_stop_and_returns_stopped():
+    """Verify stop racing with MoveL dispatch triggers follow-up StopMotion."""
+    node, client = _make_node()
+    try:
+        def handler(cmd_str):
+            if cmd_str.startswith('MoveL('):
+                stop_res = node.on_stop(Stop.Request())
+                assert stop_res.result_code == Stop.Response.OK
+            return SimpleNamespace(cmd_res='0')
+
+        client._handler = handler
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=5.0,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.STOPPED
+        assert client.commands == [
+            'CARTPoint(1,150,-100,200,180,0,30)',
+            'MoveL(CART1,10,0,0)',
+            'StopMotion()',
+            'StopMotion()',
+        ]
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize('bad_pos', [-1.0, 100.1, math.nan, math.inf])
+def test_gripper_rejects_invalid_pos(bad_pos):
+    """Verify Gripper rejects negative, non-finite, or >100 position values."""
+    node, client = _make_node()
+    try:
+        res = node.on_gripper(
+            Gripper.Request(cmd=Gripper.Request.OPEN, pos=bad_pos)
+        )
+
+        assert res.result_code == Gripper.Response.FAILED
+        assert res.grip_state == Gripper.Response.GRIP_UNKNOWN
+        assert client.commands == []
+    finally:
+        node.destroy_node()
+
+
+def test_gripper_interrupted_by_stop_returns_stopped():
+    """Verify Gripper returns STOPPED if on_stop occurred during move_gripper."""
+    node, client = _make_node()
+    try:
+        def handler(cmd_str):
+            if cmd_str.startswith('MoveGripper('):
+                node.on_stop(Stop.Request())
+            return SimpleNamespace(cmd_res='0')
+
+        client._handler = handler
+        res = node.on_gripper(
+            Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0)
+        )
+
+        assert res.result_code == Gripper.Response.STOPPED
+        assert res.grip_state == Gripper.Response.GRIP_UNKNOWN
+        assert 'GetGripperMotionDone()' not in client.commands
     finally:
         node.destroy_node()
 
@@ -305,3 +485,239 @@ def test_recover_resets_errors_and_reinitializes_robot():
         ]
     finally:
         node.destroy_node()
+
+
+def test_recover_fails_fast_when_command_service_unavailable():
+    """Verify on_recover returns FAILED immediately when command_server is down."""
+    node, client = _make_node(service_ready=False)
+    try:
+        res = node.on_recover(Recover.Request())
+
+        assert res.result_code == Recover.Response.FAILED
+        assert 'unavailable' in res.message
+        assert client.commands == []
+    finally:
+        node.destroy_node()
+
+
+def test_recover_surfaces_init_failure_reason_and_preserves_stop_seq():
+    """Verify on_recover returns exact init error and does not clear stop seq."""
+    def handler(cmd_str):
+        if cmd_str == 'ActGripper(1,1)':
+            return SimpleNamespace(cmd_res='-1')
+        return SimpleNamespace(cmd_res='0')
+
+    node, _ = _make_node(handler=handler)
+    try:
+        node._move_stop_seq = node._stop_seq
+        node.on_stop(Stop.Request())
+        res = node.on_recover(Recover.Request())
+
+        assert res.result_code == Recover.Response.FAILED
+        assert 'ActGripper' in res.message
+        assert node._is_move_stopped() is True
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize(
+    'param_name, value',
+    [
+        ('default_speed', 0.0),
+        ('default_speed', 101.0),
+        ('default_timeout_s', 0.0),
+        ('default_timeout_s', -1.0),
+        ('global_speed', 0),
+        ('gripper_index', 0),
+        ('gripper_open_pos', 101),
+        ('arrival_tol', 0.0),
+        ('arrival_n_stable', 0),
+        ('z_min', math.nan),
+    ],
+)
+def test_invalid_ros_parameter_overrides_raise_value_error(param_name, value):
+    """Verify invalid startup ROS parameters fail fast with ValueError."""
+    with pytest.raises(ValueError):
+        ControlNode(
+            auto_init=False,
+            parameter_overrides=[Parameter(param_name, value=value)],
+        )
+
+
+class _FakeFR5Node(Node):
+    """In-process fake FR5 command_server and non-realtime state publisher."""
+
+    def __init__(self, node_name: str) -> None:
+        """Initialize service server and state publisher."""
+        super().__init__(node_name)
+        self.commands: list[str] = []
+        self._lock = threading.Lock()
+        self.create_service(
+            RemoteCmdInterface,
+            CMD_SERVICE,
+            self._on_cmd,
+        )
+        self._state_pub = self.create_publisher(
+            RobotNonrtState,
+            STATE_TOPIC,
+            10,
+        )
+
+    def _on_cmd(self, req, res):
+        """Record received command and reply success."""
+        with self._lock:
+            self.commands.append(req.cmd_str)
+        res.cmd_res = '0'
+        return res
+
+    def recorded_commands(self) -> list[str]:
+        """Return a thread-safe snapshot of received commands."""
+        with self._lock:
+            return list(self.commands)
+
+    def publish_pose(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        rz: float,
+        done: int = 1,
+    ) -> None:
+        """Publish one RobotNonrtState pose sample."""
+        msg = RobotNonrtState()
+        msg.cart_x_cur_pos = float(x)
+        msg.cart_y_cur_pos = float(y)
+        msg.cart_z_cur_pos = float(z)
+        msg.cart_c_cur_pos = float(rz)
+        msg.robot_motion_done = int(done)
+        self._state_pub.publish(msg)
+
+
+def _call_ros_service(client, req, timeout_sec: float = 5.0):
+    """Call a ROS 2 service asynchronously and wait for its result."""
+    assert client.wait_for_service(timeout_sec=timeout_sec)
+    fut = client.call_async(req)
+    done = threading.Event()
+    fut.add_done_callback(lambda _fut: done.set())
+    if fut.done():
+        done.set()
+    assert done.wait(timeout=timeout_sec)
+    return fut.result()
+
+
+def test_executor_auto_init_completes_before_services_ready():
+    """Verify MultiThreadedExecutor runs auto_init before exposing services."""
+    fake_fr5 = _FakeFR5Node('fake_fr5_init_test')
+    caller_node = Node('test_caller_init')
+    move_client = caller_node.create_client(MoveTo, MOVE_TO_SRV)
+
+    fr5_executor = MultiThreadedExecutor(num_threads=2)
+    fr5_executor.add_node(fake_fr5)
+    fr5_executor.add_node(caller_node)
+    fr5_thread = threading.Thread(target=fr5_executor.spin, daemon=True)
+    fr5_thread.start()
+
+    control_node = ControlNode(auto_init=True)
+    ctrl_executor = MultiThreadedExecutor(num_threads=4)
+    ctrl_executor.add_node(control_node)
+    ctrl_thread = threading.Thread(target=ctrl_executor.spin, daemon=True)
+    ctrl_thread.start()
+
+    try:
+        assert move_client.wait_for_service(timeout_sec=5.0)
+        assert fake_fr5.recorded_commands() == [
+            'Mode(0)',
+            'RobotEnable(1)',
+            'SetSpeed(10)',
+            'ActGripper(1,1)',
+        ]
+    finally:
+        control_node.request_shutdown()
+        ctrl_executor.shutdown()
+        fr5_executor.shutdown()
+        ctrl_thread.join(timeout=2.0)
+        fr5_thread.join(timeout=2.0)
+        caller_node.destroy_node()
+        control_node.destroy_node()
+        fake_fr5.destroy_node()
+
+
+def test_executor_move_to_arrival_and_concurrent_stop():
+    """Verify real-executor MoveTo arrival and concurrent Stop interruption."""
+    fake_fr5 = _FakeFR5Node('fake_fr5_motion_test')
+    caller_node = Node('test_caller_motion')
+    move_client = caller_node.create_client(MoveTo, MOVE_TO_SRV)
+    stop_client = caller_node.create_client(Stop, STOP_SRV)
+
+    fr5_executor = MultiThreadedExecutor(num_threads=2)
+    fr5_executor.add_node(fake_fr5)
+    fr5_executor.add_node(caller_node)
+    fr5_thread = threading.Thread(target=fr5_executor.spin, daemon=True)
+    fr5_thread.start()
+
+    control_node = ControlNode(auto_init=True)
+    ctrl_executor = MultiThreadedExecutor(num_threads=4)
+    ctrl_executor.add_node(control_node)
+    ctrl_thread = threading.Thread(target=ctrl_executor.spin, daemon=True)
+    ctrl_thread.start()
+
+    try:
+        assert move_client.wait_for_service(timeout_sec=5.0)
+        assert stop_client.wait_for_service(timeout_sec=5.0)
+
+        # 1) 실제 토픽 피드백을 통한 MoveL 도착 완료 검증
+        move_req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=15.0,
+            timeout_s=5.0,
+        )
+        move_fut = move_client.call_async(move_req)
+        deadline = time.monotonic() + 4.0
+        while not move_fut.done() and time.monotonic() < deadline:
+            if 'MoveL(CART1,15,0,0)' in fake_fr5.recorded_commands():
+                fake_fr5.publish_pose(150.0, -100.0, 200.0, 30.0, done=1)
+            time.sleep(0.03)
+        assert move_fut.done()
+        assert move_fut.result().result_code == MoveTo.Response.OK
+
+        # 2) 도착 대기 중 별도 콜백 그룹의 Stop 서비스 동시 인터럽트 검증
+        move_req2 = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=250.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_J,
+            speed=20.0,
+            timeout_s=5.0,
+        )
+        move_fut2 = move_client.call_async(move_req2)
+        dispatch_deadline = time.monotonic() + 2.0
+        while (
+            'MoveJ(CART1,20,0,0)' not in fake_fr5.recorded_commands()
+            and time.monotonic() < dispatch_deadline
+        ):
+            time.sleep(0.02)
+        assert 'MoveJ(CART1,20,0,0)' in fake_fr5.recorded_commands()
+
+        stop_res = _call_ros_service(stop_client, Stop.Request(), timeout_sec=2.0)
+        assert stop_res.result_code == Stop.Response.OK
+
+        stop_deadline = time.monotonic() + 2.0
+        while not move_fut2.done() and time.monotonic() < stop_deadline:
+            time.sleep(0.02)
+        assert move_fut2.done()
+        assert move_fut2.result().result_code == MoveTo.Response.STOPPED
+        assert 'StopMotion()' in fake_fr5.recorded_commands()
+    finally:
+        control_node.request_shutdown()
+        ctrl_executor.shutdown()
+        fr5_executor.shutdown()
+        ctrl_thread.join(timeout=2.0)
+        fr5_thread.join(timeout=2.0)
+        caller_node.destroy_node()
+        control_node.destroy_node()
+        fake_fr5.destroy_node()
