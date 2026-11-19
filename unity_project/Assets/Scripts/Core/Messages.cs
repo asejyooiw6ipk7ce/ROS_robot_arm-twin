@@ -1,7 +1,14 @@
 namespace RobotTwin.Core
 {
     // 관절각 메시지 (FR5 J1~J6). 필드는 docs/interface.md 합의 후 확정.
-    public struct JointMsg { }
+    public struct JointMsg {
+        public double J1;
+        public double J2;
+        public double J3;
+        public double J4;
+        public double J5;
+        public double J6;
+     }
 
     // 조각 관측 (카메라 → Unity). 필드는 합의 후 확정 (id, 색, 위치, 각도 등).
     public struct PieceObs { }
