@@ -1,0 +1,9 @@
+uint8 PALLETIZING=1
+uint8 HOME=2
+uint8 MANUAL=3  # 선택
+uint8 mission_type
+string param    # MANUAL용 JSON. 그 외에는 빈 문자열
+---
+bool accepted
+string message     # 거부 사유: BUSY, GRIPPER_HOLDING, GRIPPER_UNKNOWN, UNKNOWN_MISSION 등
+uint32 mission_id  # 수락 시 새로 발급. 거부 시 0

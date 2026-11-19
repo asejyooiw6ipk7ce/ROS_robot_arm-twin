@@ -1,0 +1,17 @@
+uint8 OPEN=1
+uint8 CLOSE=2
+uint8 cmd
+float32 pos  # %, 0~100. 0이면 YAML 기본값 (방향·의미 실측)
+---
+uint8 OK=0
+uint8 STOPPED=1
+uint8 TIMEOUT=3
+uint8 FAILED=4
+uint8 result_code  # MoveTo와 같은 값 (OK/STOPPED/TIMEOUT/FAILED)
+
+uint8 GRIP_UNKNOWN=0
+uint8 GRIP_OPEN=1
+uint8 GRIP_HOLDING=2  # 닫았고 물체 있음
+uint8 GRIP_EMPTY=3    # 닫았는데 물체 없음
+uint8 grip_state
+string message

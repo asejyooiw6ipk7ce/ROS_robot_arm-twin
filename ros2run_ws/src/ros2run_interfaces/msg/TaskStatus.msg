@@ -1,0 +1,26 @@
+uint32 mission_id
+uint8 mission_type  # StartTask 상수와 같음
+
+uint8 STEP_NONE=0
+uint8 STEP_OBSERVE=1
+uint8 STEP_DETECT=2
+uint8 STEP_APPROACH=3
+uint8 STEP_GRASP=4
+uint8 STEP_RETREAT=5
+uint8 STEP_PLACE=6
+uint8 STEP_VERIFY=7
+uint8 STEP_SAFE_FINISH=8  # 실패 후 안전 높이 상승 → 홈
+uint8 STEP_RETURN_HOME=9  # 전체 완료 후 홈 복귀 (성공 경로). 실패 경로는 SAFE_FINISH
+uint8 step
+
+uint8 EV_PROGRESS=0  # 진행 중 (종료 아님)
+uint8 EV_DONE=1
+uint8 EV_FAILED=2
+uint8 EV_STOPPED=3
+uint8 EV_ERROR=4
+uint8 event
+
+string reason
+uint16 placed_count
+uint16 total
+builtin_interfaces/Time stamp

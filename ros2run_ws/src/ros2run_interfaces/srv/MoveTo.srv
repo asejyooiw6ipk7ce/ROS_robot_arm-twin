@@ -1,0 +1,17 @@
+uint8 MODE_J=1
+uint8 MODE_L=2
+float64 x          # mm, base_link, TCP 목표
+float64 y
+float64 z
+float64 rz         # deg. rx, ry는 control YAML의 고정값 (공구가 아래를 향하는 자세)
+uint8 mode
+float32 speed      # % (1~100)
+float32 timeout_s  # 0이면 control 기본값
+---
+uint8 OK=0
+uint8 STOPPED=1
+uint8 REJECTED=2   # Z_min, XY 범위 가드
+uint8 TIMEOUT=3
+uint8 FAILED=4     # 드라이버 호출 실패, 응답 오류
+uint8 result_code
+string message
