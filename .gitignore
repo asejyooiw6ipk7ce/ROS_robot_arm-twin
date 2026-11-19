@@ -1,0 +1,88 @@
+# ===== colcon 빌드 산출물 =====
+# 레포 루트에서 실수로 colcon build 했을 때 대비 (루트 기준으로만 무시)
+/build/
+/install/
+/log/
+
+# ===== Python (ament_python 패키지) =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# ===== C++ / CMake (fr5_interfaces 등 ament_cmake) =====
+compile_commands.json
+CMakeLists.txt.user
+# clangd 캐시
+.cache/
+
+# ===== ROS 2 기록물 =====
+# 드라이버 실측용 rosbag은 용량이 커서 제외
+rosbag2_*/
+*.db3
+*.mcap
+
+# ===== 에디터 / IDE =====
+.vscode/
+.idea/
+*.swp
+*~
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
+
+# ===== 비밀값 =====
+.env
+
+# ===== AI 도구 / 에이전트 =====
+# Claude Code
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+
+# Gemini / Antigravity
+.gemini/
+.antigravity/
+GEMINI.md
+
+# OpenAI Codex / 공통 에이전트 설정
+.codex/
+.agent/
+.agents/
+AGENTS.md
+AGENTS.override.md
+
+# Cursor / Windsurf / GitHub Copilot
+.cursor/
+.cursorrules
+.cursorignore
+.cursorindexingignore
+.windsurf/
+.windsurfrules
+.codeium/
+.copilot/
+.github/copilot-instructions.md
+.github/instructions/
+
+# 기타 AI 코딩 도구 (Aider, Cline, Roo, Continue, Amazon Q, Kiro, Junie, OpenCode 등)
+.aider*
+.clinerules
+.roo/
+.roorules
+.continue/
+.amazonq/
+.kiro/
+.junie/
+.augment/
+.opencode/
+.trae/
+.serena/
+.ai/
+.aiignore
+.aiexclude
+.mcp.json
