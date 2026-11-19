@@ -68,28 +68,34 @@
 | errorCode | | |
 | timestamp | | |
 
-### 4-6. 배치 명령 (`PlaceCommand`, Unity → 제어팀)
+### 4-6. 배치 명령 (`PlaceCommand`, Unity → 제어팀) 🟨
+
+> 🟨 논의 중. `feature/changmin/interfaces` 브랜치의 `ros2run_interfaces` 정의를 참고한 후보안입니다. 확정 전입니다.
+> 후보: Unity는 로봇 관절을 직접 명령하지 않고, 제어팀의 `StartTask`(미션 단위)를 호출하는 구조.
+
 | 필드 | 타입 | 비고 |
 |---|---|---|
-| commandId | | 명령 식별자 (완료 응답 매칭용) |
-| color | | |
+| commandId | | 명령 식별자. 후보: `StartTask` 응답의 `mission_id` 사용 🟨 |
+| mission_type | uint8 | 후보: `PALLETIZING=1`, `HOME=2`, `MANUAL=3`(선택) 🟨 |
+| param | string | `MANUAL`일 때만 JSON. 스키마 ⬜ 🟨 |
+| color | | ⬜ (`MANUAL` JSON에 포함할지 미정) |
 | pieceId | | ⬜ 누가 정하는지 (6번 참고) |
-| markerId | | |
-| targetPose | | 위치 + 각도 기준 ⬜ |
+| markerId | | ⬜ 마커 ID 체계 (7번 참고) |
+| targetPose | | 후보: `MoveTo`의 x, y, z(mm, base_link 기준), rz(도). rx, ry는 제어팀 고정값 🟨 |
 
-## 5. 명령 흐름 / 완료 신호 ⬜
+## 5. 명령 흐름 / 완료 신호 ⬜ (후보 🟨 포함)
 
-- [ ] 명령 수신 확인 응답(ACK) 필요 여부: ____
-- [ ] 완료 신호: 그리퍼 해제 / 이동 종료 / 기타 ____
-- [ ] 실패·오류 신호와 응답 형식: ____
-- [ ] 명령 타임아웃 시간: ____ 초
-- [ ] 한 번에 명령 1개만 허용 여부 (큐 정책): ____
+- [ ] 명령 수신 확인 응답(ACK): 후보 - `StartTask` 응답의 `accepted`, `message`(거부 사유: BUSY 등) 🟨
+- [ ] 완료 신호: 후보 - `TaskStatus`의 `event`가 `EV_DONE`(완료) 🟨
+- [ ] 실패·오류 신호: 후보 - `TaskStatus`의 `EV_FAILED`, `EV_ERROR`, `EV_STOPPED` 및 `MoveTo`/`Gripper`의 `result_code` 🟨
+- [ ] 명령 타임아웃 시간: ____ 초 ⬜
+- [ ] 한 번에 명령 1개만 허용 여부: 후보 - `StartTask`가 `BUSY`로 거부 🟨
 
 ## 6. 조각을 집을 위치는 누가 정하는가 ⬜
 
 - [ ] 카메라팀이 조각 위치를 발행하고 제어팀이 그 위치로 집기
 - [ ] Unity 명령에 집을 위치를 포함
-- [ ] 제어팀이 자체적으로 탐색 후 집기
+- [ ] 제어팀이 자체적으로 탐색 후 집기 (후보 🟨: `TaskStatus`의 `STEP_DETECT`가 제어팀 미션 단계에 있음)
 - 결정자: ____ / 근거: ____
 
 ## 7. 마커 ID 체계 ⬜
@@ -127,4 +133,4 @@
 
 | 날짜 | 변경 내용 | 변경자 | 합의 확인 |
 |---|---|---|---|
-| | | | |
+| 2026-11-19 | 4-6, 5, 6번에 `feature/changmin/interfaces`의 ROS 서비스/메시지 정의를 🟨 후보로 반영 | Unity 디지털트윈 | ⬜ 제어팀 확인 필요 |
