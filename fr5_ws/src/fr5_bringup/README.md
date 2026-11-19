@@ -1,4 +1,4 @@
-# twin_bringup
+# fr5_bringup
 
 전체 실행 launch 파일 (**공동 영역**).
 
