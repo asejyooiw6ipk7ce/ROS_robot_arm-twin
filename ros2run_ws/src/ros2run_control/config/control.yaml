@@ -1,0 +1,27 @@
+# ros2run_control 기본 파라미터 설정
+# 주의: z_min, xy_bounds, fixed_rx/ry, 그리퍼 위치는 실기 테이블·툴 좌표계 실측 후 조정 필요
+/**:
+  ros__parameters:
+    # MotionGuard: 안전 작업영역 경계 (base_link 기준, 단위: mm)
+    z_min: 50.0
+    xy_bounds: [-700.0, 700.0, -700.0, 700.0]  # [x_min, x_max, y_min, y_max]
+
+    # MoveTo.srv: 공구가 아래를 향하는 고정 자세 (단위: deg) 및 기본 이동 설정
+    fixed_rx: 180.0
+    fixed_ry: 0.0
+    default_speed: 10.0
+    default_timeout_s: 65.0
+
+    # FairinoCommander: 좌표계 번호 및 초기 전역 속도(%)
+    tool_id: 1  # 실기 그리퍼 TCP(tool_num=1)
+    user_id: 0
+    global_speed: 10
+
+    # Gripper.srv: 그리퍼 인덱스 및 pos=0일 때 사용할 기본 열림/닫힘 위치(%)
+    gripper_index: 1
+    gripper_open_pos: 100
+    gripper_close_pos: 0
+
+    # ArrivalWaiter: 도착 판정 허용오차(mm, deg) 및 연속 안정 샘플 수
+    arrival_tol: 2.0
+    arrival_n_stable: 3
