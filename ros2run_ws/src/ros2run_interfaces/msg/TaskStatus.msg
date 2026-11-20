@@ -20,7 +20,7 @@ uint8 EV_STOPPED=3
 uint8 EV_ERROR=4
 uint8 event
 
-string reason
+string reason                 # EV_FAILED일 때 사유: UNKNOWN_COLOR, UNKNOWN_MARKER 등
 uint16 placed_count
 uint16 total
 builtin_interfaces/Time stamp

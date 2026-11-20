@@ -1,9 +1,10 @@
 uint8 PALLETIZING=1
 uint8 HOME=2
 uint8 MANUAL=3  # 선택
+uint8 PLACE_ONE=4     # Unity 배치 요청. param에 색과 마커 지정
 uint8 mission_type
-string param    # MANUAL용 JSON. 그 외에는 빈 문자열
+string param    # MANUAL·PLACE_ONE용 JSON ex. {"color":"RED","marker_id":3}
 ---
 bool accepted
-string message     # 거부 사유: BUSY, GRIPPER_HOLDING, GRIPPER_UNKNOWN, UNKNOWN_MISSION 등
+string message     # 거부 사유: BUSY, GRIPPER_HOLDING, GRIPPER_UNKNOWN, UNKNOWN_MISSION, BAD_PARAM 등
 uint32 mission_id  # 수락 시 새로 발급. 거부 시 0

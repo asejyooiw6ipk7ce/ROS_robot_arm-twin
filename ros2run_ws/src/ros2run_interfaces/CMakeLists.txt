@@ -15,6 +15,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TaskStatus.msg"
   "msg/DetectedObject3D.msg"
   "msg/DetectedPallet.msg"
+  "msg/SceneState.msg"
   "srv/SystemCommand.srv"
   "srv/StartTask.srv"
   "srv/TaskControl.srv"
@@ -23,6 +24,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/Gripper.srv"
   "srv/Stop.srv"
   "srv/Recover.srv"
+  "srv/PlaceRequest.srv"
   DEPENDENCIES builtin_interfaces
 )
 
