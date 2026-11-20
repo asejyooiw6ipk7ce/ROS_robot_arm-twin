@@ -32,6 +32,11 @@ from ros2run_control.commander import (
     FR5Error,
     FR5TimeoutError,
 )
+from ros2run_control.interference import (
+    interference_reason,
+    REASON_ESTOP,
+    REASON_MANUAL_MODE,
+)
 from ros2run_control.motion_guard import MotionGuard
 
 CMD_SERVICE = '/fairino_remote_command_service'
@@ -109,10 +114,15 @@ class ControlNode(Node):
         arrival_n_stable = int(
             self.declare_parameter('arrival_n_stable', 3).value
         )
+        self._feedback_max_age_s = float(
+            self.declare_parameter('feedback_max_age_s', 2.0).value
+        )
 
         self._validate_params(tool_id, user_id, gripper_index)
 
-        self._latest_state: Optional[RobotNonrtState] = None
+        self._state_sample: tuple[
+            Optional[RobotNonrtState], Optional[float]
+        ] = (None, None)
         self._stop_seq = 0
         self._move_stop_seq = 0
         self._shutting_down = False
@@ -127,7 +137,7 @@ class ControlNode(Node):
         self._waiter = ArrivalWaiter(
             tol=arrival_tol,
             n_stable=arrival_n_stable,
-            state_getter=lambda: self._latest_state,
+            state_getter=lambda: self._state_sample[0],
             stop_checker=self._is_move_stopped,
         )
 
@@ -212,6 +222,14 @@ class ControlNode(Node):
             raise ValueError(
                 'gripper_open_pos and gripper_close_pos must be in [0, 100]'
             )
+        if (
+            not math.isfinite(self._feedback_max_age_s)
+            or self._feedback_max_age_s <= 0.0
+        ):
+            raise ValueError(
+                f'feedback_max_age_s must be > 0, '
+                f'got {self._feedback_max_age_s}'
+            )
 
     def _register_services(self) -> None:
         """Advertise ROS control services once."""
@@ -276,8 +294,18 @@ class ControlNode(Node):
             pass
 
     def _on_state(self, msg: RobotNonrtState) -> None:
-        """Update cached RobotNonrtState message from subscription."""
-        self._latest_state = msg
+        """Update cached RobotNonrtState message and receive timestamp."""
+        self._state_sample = (msg, float(self._monotonic_clock()))
+
+    def _check_interference(self) -> Optional[str]:
+        """Return active external interference reason or None."""
+        state, last_rx = self._state_sample
+        return interference_reason(
+            state,
+            last_rx,
+            float(self._monotonic_clock()),
+            self._feedback_max_age_s,
+        )
 
     def _init_robot(self, *, reset_gripper: bool = False) -> bool:
         """Enable robot in auto mode, set global speed, and activate gripper."""
@@ -349,6 +377,15 @@ class ControlNode(Node):
         timeout = (
             self._default_timeout_s if raw_timeout == 0.0 else raw_timeout
         )
+
+        reason = self._check_interference()
+        if reason is not None:
+            res.result_code = MoveTo.Response.FAILED
+            res.message = reason
+            self.get_logger().warning(
+                f'MoveTo blocked by interference: {reason}'
+            )
+            return res
 
         # 이번 이동 시작 시점의 stop 시퀀스를 스냅샷(on_recover와 독립 유지)
         start_stop_seq = self._stop_seq
@@ -444,6 +481,16 @@ class ControlNode(Node):
             )
         else:
             pos = int(round(raw_pos))
+
+        reason = self._check_interference()
+        if reason is not None:
+            res.result_code = Gripper.Response.FAILED
+            res.grip_state = Gripper.Response.GRIP_UNKNOWN
+            res.message = reason
+            self.get_logger().warning(
+                f'Gripper blocked by interference: {reason}'
+            )
+            return res
 
         start_stop_seq = self._stop_seq
         try:
@@ -554,6 +601,15 @@ class ControlNode(Node):
         del req
         if res is None:
             res = Recover.Response()
+
+        reason = self._check_interference()
+        if reason in (REASON_ESTOP, REASON_MANUAL_MODE):
+            res.result_code = Recover.Response.FAILED
+            res.message = reason
+            self.get_logger().warning(
+                f'Recover blocked by interference: {reason}'
+            )
+            return res
 
         if not self._client.wait_for_service(timeout_sec=2.0):
             res.result_code = Recover.Response.FAILED

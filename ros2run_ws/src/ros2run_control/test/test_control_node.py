@@ -23,6 +23,11 @@ from ros2run_control.control_node import (
     STATE_TOPIC,
     STOP_SRV,
 )
+from ros2run_control.interference import (
+    REASON_ESTOP,
+    REASON_LINK_LOST,
+    REASON_MANUAL_MODE,
+)
 
 
 class FakeCmdClient:
@@ -85,7 +90,11 @@ _TEST_GUARD_OVERRIDES = [
 ]
 
 
-def _make_node(handler=None, service_ready: bool = True):
+def _make_node(
+    handler=None,
+    service_ready: bool = True,
+    feed_state: bool = True,
+):
     node = ControlNode(
         auto_init=False,
         parameter_overrides=list(_TEST_GUARD_OVERRIDES),
@@ -94,6 +103,8 @@ def _make_node(handler=None, service_ready: bool = True):
     node._client = fake_client
     node._cmd._client = fake_client
     node._sleep = lambda _dt: None
+    if feed_state:
+        _feed_pose(node, x=0.0, y=0.0, z=0.0, rz=0.0, done=0)
     return node, fake_client
 
 
@@ -104,6 +115,8 @@ def _feed_pose(
     z: float = 300.0,
     rz: float = 45.0,
     done: int = 1,
+    emg: int = 0,
+    robot_mode: int = 0,
 ) -> None:
     msg = RobotNonrtState()
     msg.cart_x_cur_pos = float(x)
@@ -111,6 +124,8 @@ def _feed_pose(
     msg.cart_z_cur_pos = float(z)
     msg.cart_c_cur_pos = float(rz)
     msg.robot_motion_done = int(done)
+    msg.emg = int(emg)
+    msg.robot_mode = int(robot_mode)
     node._on_state(msg)
 
 
@@ -528,9 +543,10 @@ def test_gripper_close_poll_timeout_returns_timeout():
             return SimpleNamespace(cmd_res='0,0,0')
         return SimpleNamespace(cmd_res='0')
 
-    node, _ = _make_node(handler=handler)
+    node, _ = _make_node(handler=handler, feed_state=False)
     clock = {'t': 0.0}
     node._monotonic_clock = lambda: clock['t']
+    _feed_pose(node)
 
     def advance(dt):
         clock['t'] += dt
@@ -634,6 +650,9 @@ def test_recover_surfaces_init_failure_reason_and_preserves_stop_seq():
         ('gripper_open_pos', 101),
         ('arrival_tol', 0.0),
         ('arrival_n_stable', 0),
+        ('feedback_max_age_s', 0.0),
+        ('feedback_max_age_s', -1.0),
+        ('feedback_max_age_s', math.nan),
         ('z_min', math.nan),
     ],
 )
@@ -793,6 +812,15 @@ def test_executor_move_to_arrival_and_concurrent_stop():
         assert move_client.wait_for_service(timeout_sec=5.0)
         assert stop_client.wait_for_service(timeout_sec=5.0)
 
+        init_deadline = time.monotonic() + 2.0
+        while (
+            control_node._state_sample[0] is None
+            and time.monotonic() < init_deadline
+        ):
+            fake_fr5.publish_pose(0.0, 0.0, 100.0, 0.0, done=1)
+            time.sleep(0.02)
+        assert control_node._state_sample[0] is not None
+
         # 1) 실제 토픽 피드백을 통한 MoveL 도착 완료 검증
         move_req = MoveTo.Request(
             x=150.0,
@@ -813,6 +841,7 @@ def test_executor_move_to_arrival_and_concurrent_stop():
         assert move_fut.result().result_code == MoveTo.Response.OK
 
         # 2) 도착 대기 중 별도 콜백 그룹의 Stop 서비스 동시 인터럽트 검증
+        fake_fr5.publish_pose(0.0, 0.0, 100.0, 0.0, done=1)
         move_req2 = MoveTo.Request(
             x=150.0,
             y=-100.0,
@@ -849,3 +878,119 @@ def test_executor_move_to_arrival_and_concurrent_stop():
         caller_node.destroy_node()
         control_node.destroy_node()
         fake_fr5.destroy_node()
+
+
+def _make_interfered_node(scenario: str):
+    if scenario == 'no_state':
+        return _make_node(feed_state=False)
+    if scenario == 'estop':
+        node, client = _make_node()
+        _feed_pose(node, emg=1, robot_mode=0)
+        return node, client
+    if scenario == 'manual_mode':
+        node, client = _make_node()
+        _feed_pose(node, emg=0, robot_mode=1)
+        return node, client
+    if scenario == 'stale':
+        node, client = _make_node(feed_state=False)
+        clock = {'t': 10.0}
+        node._monotonic_clock = lambda: clock['t']
+        _feed_pose(node, emg=0, robot_mode=0)
+        clock['t'] = 12.1
+        return node, client
+    raise AssertionError(f'Unexpected scenario: {scenario}')
+
+
+@pytest.mark.parametrize(
+    'scenario, expected_reason',
+    [
+        ('estop', REASON_ESTOP),
+        ('manual_mode', REASON_MANUAL_MODE),
+        ('no_state', REASON_LINK_LOST),
+        ('stale', REASON_LINK_LOST),
+    ],
+)
+def test_move_to_blocks_on_interference_without_sending_command(
+    scenario, expected_reason
+):
+    """Verify MoveTo returns FAILED with interference reason without commanding FR5."""
+    node, client = _make_interfered_node(scenario)
+    try:
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=5.0,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.FAILED
+        assert expected_reason in res.message
+        assert client.commands == []
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize(
+    'scenario, expected_reason',
+    [
+        ('estop', REASON_ESTOP),
+        ('manual_mode', REASON_MANUAL_MODE),
+        ('no_state', REASON_LINK_LOST),
+        ('stale', REASON_LINK_LOST),
+    ],
+)
+def test_gripper_blocks_on_interference_without_sending_command(
+    scenario, expected_reason
+):
+    """Verify Gripper returns FAILED with interference reason without commanding FR5."""
+    node, client = _make_interfered_node(scenario)
+    try:
+        res = node.on_gripper(
+            Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0)
+        )
+
+        assert res.result_code == Gripper.Response.FAILED
+        assert res.grip_state == Gripper.Response.GRIP_UNKNOWN
+        assert expected_reason in res.message
+        assert client.commands == []
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize(
+    'scenario, expected_reason',
+    [
+        ('estop', REASON_ESTOP),
+        ('manual_mode', REASON_MANUAL_MODE),
+    ],
+)
+def test_recover_blocks_on_estop_and_manual_mode_without_sending_command(
+    scenario, expected_reason
+):
+    """Verify Recover returns FAILED on ESTOP or MANUAL_MODE without calling FR5."""
+    node, client = _make_interfered_node(scenario)
+    try:
+        res = node.on_recover(Recover.Request())
+
+        assert res.result_code == Recover.Response.FAILED
+        assert expected_reason in res.message
+        assert client.commands == []
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize('scenario', ['no_state', 'stale'])
+def test_recover_allows_link_lost_for_delayed_driver_recovery(scenario):
+    """Verify Recover still runs re-init when robot state is missing or stale."""
+    node, client = _make_interfered_node(scenario)
+    try:
+        res = node.on_recover(Recover.Request())
+
+        assert res.result_code == Recover.Response.OK
+        assert client.commands[0] == 'ResetAllError()'
+    finally:
+        node.destroy_node()

@@ -23,3 +23,7 @@
     # ArrivalWaiter: 도착 판정 허용오차(mm, deg) 및 연속 안정 샘플 수
     arrival_tol: 2.0
     arrival_n_stable: 3
+
+    # 외부 간섭 감시: /nonrt_state_data 수신 만료 기준(초)
+    # TODO(실기 확인): 실측 피드백 주기·지터 확인 후 조정
+    feedback_max_age_s: 2.0
