@@ -1,0 +1,7 @@
+# 작업영역 안전 가드 파라미터 (ControlNode 및 mock_control 공용)
+# 주의: 실측 전 임시값 — 실제 테이블 높이 및 작업영역 실측 후 확정 필요
+/**:
+  ros__parameters:
+    # base_link 기준, 단위: mm
+    z_min: 50.0  # 실측 전 임시값 (테이블 충돌 방지 하한)
+    xy_bounds: [-700.0, 700.0, -700.0, 700.0]  # 실측 전 임시값 [x_min, x_max, y_min, y_max]
