@@ -80,7 +80,7 @@ class ControlNode(Node):
             self.declare_parameter('default_timeout_s', 65.0).value
         )
 
-        tool_id = int(self.declare_parameter('tool_id', 0).value)
+        tool_id = int(self.declare_parameter('tool_id', 1).value)
         user_id = int(self.declare_parameter('user_id', 0).value)
         self._global_speed = int(
             self.declare_parameter('global_speed', 10).value

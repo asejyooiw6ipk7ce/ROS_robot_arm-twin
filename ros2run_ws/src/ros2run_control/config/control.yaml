@@ -13,7 +13,7 @@
     default_timeout_s: 65.0
 
     # FairinoCommander: 좌표계 번호 및 초기 전역 속도(%)
-    tool_id: 0
+    tool_id: 1  # 실기 그리퍼 TCP(tool_num=1)
     user_id: 0
     global_speed: 10
 

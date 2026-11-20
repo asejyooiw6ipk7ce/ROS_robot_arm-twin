@@ -2,6 +2,7 @@
 
 from concurrent.futures import Future
 import math
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -54,12 +55,28 @@ class FakeCmdClient:
 
 @pytest.fixture(scope='module', autouse=True)
 def _ros_context():
-    """Initialize rclpy once for ControlNode tests."""
-    if not rclpy.ok():
-        rclpy.init()
-    yield
-    if rclpy.ok():
-        rclpy.shutdown()
+    """Initialize rclpy on an isolated localhost domain away from live FR5."""
+    live_domain = os.environ.get('ROS_DOMAIN_ID', '').strip()
+    test_domain = 99 if live_domain != '99' else 98
+    saved_env = {
+        key: os.environ.get(key)
+        for key in ('ROS_DOMAIN_ID', 'ROS_LOCALHOST_ONLY', 'CYCLONEDDS_URI')
+    }
+    os.environ['ROS_DOMAIN_ID'] = str(test_domain)
+    os.environ['ROS_LOCALHOST_ONLY'] = '1'
+    os.environ.pop('CYCLONEDDS_URI', None)
+    try:
+        if not rclpy.ok():
+            rclpy.init(domain_id=test_domain)
+        yield
+    finally:
+        if rclpy.ok():
+            rclpy.shutdown()
+        for key, val in saved_env.items():
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
 
 
 def _make_node(handler=None, service_ready: bool = True):
@@ -161,7 +178,7 @@ def test_move_to_mode_l_registers_cart_moves_and_waits_for_arrival():
         assert res.result_code == MoveTo.Response.OK
         assert client.commands == [
             'CARTPoint(1,150,-100,200,180,0,30)',
-            'MoveL(CART1,10,0,0)',
+            'MoveL(CART1,10,1,0)',
         ]
     finally:
         node.destroy_node()
@@ -193,7 +210,7 @@ def test_move_to_arrival_timeout_sends_stop_and_returns_timeout():
         assert res.result_code == MoveTo.Response.TIMEOUT
         assert client.commands == [
             'CARTPoint(1,150,-100,200,180,0,30)',
-            'MoveJ(CART1,20,0,0)',
+            'MoveJ(CART1,20,1,0)',
             'StopMotion()',
         ]
     finally:
@@ -319,7 +336,7 @@ def test_move_to_send_timeout_uses_remaining_budget_and_stops():
         assert elapsed < 0.5
         assert client.commands == [
             'CARTPoint(1,150,-100,200,180,0,30)',
-            'MoveL(CART1,10,0,0)',
+            'MoveL(CART1,10,1,0)',
             'StopMotion()',
         ]
     finally:
@@ -377,7 +394,7 @@ def test_stop_during_move_dispatch_sends_followup_stop_and_returns_stopped():
         assert res.result_code == MoveTo.Response.STOPPED
         assert client.commands == [
             'CARTPoint(1,150,-100,200,180,0,30)',
-            'MoveL(CART1,10,0,0)',
+            'MoveL(CART1,10,1,0)',
             'StopMotion()',
             'StopMotion()',
         ]
@@ -754,7 +771,7 @@ def test_executor_move_to_arrival_and_concurrent_stop():
         move_fut = move_client.call_async(move_req)
         deadline = time.monotonic() + 4.0
         while not move_fut.done() and time.monotonic() < deadline:
-            if 'MoveL(CART1,15,0,0)' in fake_fr5.recorded_commands():
+            if 'MoveL(CART1,15,1,0)' in fake_fr5.recorded_commands():
                 fake_fr5.publish_pose(150.0, -100.0, 200.0, 30.0, done=1)
             time.sleep(0.03)
         assert move_fut.done()
@@ -773,11 +790,11 @@ def test_executor_move_to_arrival_and_concurrent_stop():
         move_fut2 = move_client.call_async(move_req2)
         dispatch_deadline = time.monotonic() + 2.0
         while (
-            'MoveJ(CART1,20,0,0)' not in fake_fr5.recorded_commands()
+            'MoveJ(CART1,20,1,0)' not in fake_fr5.recorded_commands()
             and time.monotonic() < dispatch_deadline
         ):
             time.sleep(0.02)
-        assert 'MoveJ(CART1,20,0,0)' in fake_fr5.recorded_commands()
+        assert 'MoveJ(CART1,20,1,0)' in fake_fr5.recorded_commands()
 
         stop_res = _call_ros_service(stop_client, Stop.Request(), timeout_sec=2.0)
         assert stop_res.result_code == Stop.Response.OK
