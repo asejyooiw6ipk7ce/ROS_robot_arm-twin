@@ -8,6 +8,15 @@
 #   - 실행 모델: MoveTo/Gripper가 도착 대기(ArrivalWaiter.wait)로 블로킹되는 동안에도
 #     /nonrt_state_data 구독 콜백, Stop 서비스, RemoteCmdInterface 클라이언트 응답이
 #     막히지 않도록 MultiThreadedExecutor와 4개의 CallbackGroup으로 분리한다.
+#
+# [변경 2026-11-20] 서비스 이름을 스펙 이름 규칙에 맞춘다 (스펙 §1, §2)
+# 무엇이 바뀌었나: 스펙은 모든 서비스를 /fr5/<모듈>/<이름>으로 정했다. 지금 이 노드는 /control/* 를 쓴다.
+# 이 노드가 할 일:
+#   1. MOVE_TO_SRV, GRIPPER_SRV, STOP_SRV, RECOVER_SRV 상수를 각각
+#      /fr5/control/move_to, /fr5/control/gripper, /fr5/control/stop, /fr5/control/recover 로 바꾼다.
+# 완료 조건: `ros2 service list`에 /fr5/control/* 4개가 보인다.
+# 호출하는 쪽: task_manager (아직 구현 전)
+# 담당: 미정 (제어팀 영역으로 보이나 확인 필요)
 
 import math
 import time
