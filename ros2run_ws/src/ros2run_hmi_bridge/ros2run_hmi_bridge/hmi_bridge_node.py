@@ -1,44 +1,121 @@
-"""hmi_bridge 노드 (골격). 아직 구현 전이라 실행하면 NotImplementedError가 난다."""
+"""ROS 2 HMI bridge node for FR5 digital twin synchronization."""
 
 # [신규 2026-11-20] hmi_bridge: Unity와 로봇 시스템 사이의 중계 노드
 # 스펙: §2(system/place 클라이언트), §3.1(관절 미러링), §3.2(배치 미러링), §5(PlaceRequest 중계)
 # 담당: Unity 담당 (본인)
 #
-# 이 노드가 할 일:
-#   1. 관절 미러링
-#      - /nonrt_state_data(RobotNonrtState, 단위 deg)를 받는다.
-#      - /fr5/hmi/joint_states(JointState, 단위 rad)로 발행한다. 값은 deg × π/180.
-#      - E_STOP, ERROR, 수동 모드 상태와 관계없이 계속 발행한다.
-#      - 드라이버 토픽이 끊기면 발행도 멈춘다. Unity는 마지막 포즈를 유지한다.
-#
-#   2. 배치 미러링
-#      - /fr5/perception/scene(Detect 결과)과 /fr5/task/status(placed 목록)를 받는다.
-#      - 두 입력을 합쳐 /fr5/hmi/scene(SceneState)으로 발행한다.
-#      - 입력이 바뀔 때마다, 그리고 1 Hz로 발행한다. QoS는 reliable, transient_local, depth 1.
-#
-#   3. 배치 요청 중계
-#      - Unity의 요청(색, 마커 ID)을 받아 /fr5/system/place(PlaceRequest)를 호출한다.
-#      - 호출은 call_async로 하고, 타임아웃은 3 s다. 콜백 안에서 동기로 기다리지 않는다.
-#      - 응답(accepted, message, mission_id)을 Unity에 그대로 돌려준다.
-#
-#   4. 정지
-#      - Unity의 정지 버튼은 /fr5/system/command에 SystemCommand(STOP)을 보낸다.
-#
-#   5. 하트비트
-#      - Unity가 주기적으로 보내는 신호가 N초 동안 없으면 SystemCommand(STOP)을 보낸다.
-#      - N은 스펙 §7 「Unity 연결 끊김 시 정지」에서 정한다. 아직 미정이다.
-#
-# 주의:
-#   - Unity가 이 노드를 부를 서비스 이름과 통신 방식은 스펙에 없다(§7 「Unity 통신 방식」 잠정 ROS-TCP).
-#   - 이 노드는 로봇을 직접 움직이지 않는다. 움직임은 state_manager와 task_manager가 맡는다.
-#
-# 완료 조건:
-#   - ros2 topic echo /fr5/hmi/joint_states 에서 rad 값이 나온다.
-#   - Unity 요청 한 번이 PlaceRequest 응답(accepted 또는 거부 사유)으로 돌아온다.
+# 구현 범위:
+#   - [완료/현재 커밋] 1. 관절 미러링: /nonrt_state_data(deg) -> /fr5/hmi/joint_states(rad)
+#   - [후속 커밋 예정] 2. 배치 미러링: /fr5/perception/scene + /fr5/task/status -> /fr5/hmi/scene
+#   - [후속 커밋 예정] 3. 배치 요청 중계: Unity 요청 -> /fr5/system/place(PlaceRequest)
+#   - [후속 커밋 예정] 4. 정지: Unity 정지 버튼 -> /fr5/system/command(STOP)
+#   - [후속 커밋 예정] 5. 하트비트: Unity 연결 끊김 N초 감지 시 STOP 송신
+
+import math
+from typing import Any, Optional
+
+from fairino_msgs.msg import RobotNonrtState
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+
+ROBOT_STATE_TOPIC = '/nonrt_state_data'
+JOINT_STATES_TOPIC = '/fr5/hmi/joint_states'
+
+# fairino5_v6.urdf 회전 관절 이름 및 순서 (그리퍼 관절 없음)
+JOINT_NAMES: tuple[str, ...] = ('j1', 'j2', 'j3', 'j4', 'j5', 'j6')
+_JOINT_POS_ATTRS: tuple[str, ...] = (
+    'j1_cur_pos',
+    'j2_cur_pos',
+    'j3_cur_pos',
+    'j4_cur_pos',
+    'j5_cur_pos',
+    'j6_cur_pos',
+)
 
 
-def main(args=None):
-    raise NotImplementedError('hmi_bridge_node는 아직 구현 전입니다. 주석의 할 일을 먼저 확인하세요.')
+class HmiBridgeNode(Node):
+    """Bridge FR5 robot state and task interfaces for the Unity digital twin."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Initialize HmiBridgeNode publishers and subscriptions."""
+        super().__init__('hmi_bridge_node', **kwargs)
+        self._link_lost_logged = False
+        self._joint_pub = self.create_publisher(
+            JointState,
+            JOINT_STATES_TOPIC,
+            10,
+        )
+        self._robot_state_sub = self.create_subscription(
+            RobotNonrtState,
+            ROBOT_STATE_TOPIC,
+            self.on_robot_state,
+            10,
+        )
+
+    def on_robot_state(self, msg: RobotNonrtState) -> None:
+        """Mirror valid FR5 joint positions to /fr5/hmi/joint_states in radians."""
+        # command_server는 연결/수신 실패 시 reconnect_flag!=0과 0 초기화된 관절값을 발행한다.
+        # 이를 무시해야 Unity가 마지막 관절 포즈를 유지한다.
+        if int(getattr(msg, 'reconnect_flag', 0)) != 0:
+            if not self._link_lost_logged:
+                self.get_logger().warning(
+                    'FR5 /nonrt_state_data reconnect_flag != 0; '
+                    'pausing /fr5/hmi/joint_states publish'
+                )
+                self._link_lost_logged = True
+            return
+
+        if self._link_lost_logged:
+            self.get_logger().info(
+                'FR5 /nonrt_state_data recovered; '
+                'resuming /fr5/hmi/joint_states publish'
+            )
+            self._link_lost_logged = False
+
+        try:
+            joint_state = self._to_joint_state(msg)
+        except (AttributeError, TypeError, ValueError) as exc:
+            self.get_logger().warning(
+                f'Ignoring invalid RobotNonrtState sample: {exc}'
+            )
+            return
+
+        # E_STOP, ERROR, 수동 모드와 무관하게 유효한 관절 피드백은 계속 미러링한다.
+        self._joint_pub.publish(joint_state)
+
+    def _to_joint_state(self, nrt: RobotNonrtState) -> JointState:
+        """Convert RobotNonrtState joint angles (deg) to a JointState message (rad)."""
+        deg_values = [float(getattr(nrt, attr)) for attr in _JOINT_POS_ATTRS]
+        if not all(math.isfinite(val) for val in deg_values):
+            raise ValueError(
+                f'Non-finite joint position in RobotNonrtState: {deg_values!r}'
+            )
+
+        joint_state = JointState()
+        joint_state.header.stamp = self.get_clock().now().to_msg()
+        joint_state.name = list(JOINT_NAMES)
+        joint_state.position = [math.radians(val) for val in deg_values]
+        joint_state.velocity = []
+        joint_state.effort = []
+        return joint_state
+
+
+def main(args: Optional[list[str]] = None) -> None:
+    """Run HmiBridgeNode."""
+    rclpy.init(args=args)
+    node: Optional[HmiBridgeNode] = None
+    try:
+        node = HmiBridgeNode()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
