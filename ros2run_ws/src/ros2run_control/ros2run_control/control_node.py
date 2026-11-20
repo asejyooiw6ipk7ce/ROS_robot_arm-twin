@@ -24,6 +24,7 @@ from ros2run_interfaces.srv import Gripper, MoveTo, Recover, Stop
 
 from ros2run_control.arrival_waiter import (
     ArrivalWaiter,
+    WAIT_FAILED,
     WAIT_OK,
     WAIT_STOPPED,
 )
@@ -50,6 +51,7 @@ RECOVER_SRV = '/control/recover'
 GRIPPER_ACT_WAIT_S = 1.0
 GRIPPER_DONE_TIMEOUT_S = 5.0
 GRIPPER_POLL_INTERVAL_S = 0.1
+INTERFERENCE_STOP_TIMEOUT_S = 0.5
 
 
 class ControlNode(Node):
@@ -139,6 +141,7 @@ class ControlNode(Node):
             n_stable=arrival_n_stable,
             state_getter=lambda: self._state_sample[0],
             stop_checker=self._is_move_stopped,
+            interference_checker=self._check_interference,
         )
 
         self._motion_group = MutuallyExclusiveCallbackGroup()
@@ -286,12 +289,17 @@ class ControlNode(Node):
             or not rclpy.ok()
         )
 
-    def _try_stop(self) -> None:
-        """Send best-effort StopMotion without raising on failure."""
+    def _try_stop(self, *, timeout: Optional[float] = None) -> None:
+        """Send best-effort StopMotion and log any failure without raising."""
         try:
-            self._cmd.stop()
-        except FR5Error:
-            pass
+            if timeout is None:
+                self._cmd.stop()
+            else:
+                self._cmd.stop(timeout=timeout)
+        except FR5Error as exc:
+            self.get_logger().warning(
+                f'Best-effort StopMotion failed: {exc}'
+            )
 
     def _on_state(self, msg: RobotNonrtState) -> None:
         """Update cached RobotNonrtState message and receive timestamp."""
@@ -390,7 +398,7 @@ class ControlNode(Node):
         # 이번 이동 시작 시점의 stop 시퀀스를 스냅샷(on_recover와 독립 유지)
         start_stop_seq = self._stop_seq
         self._move_stop_seq = start_stop_seq
-        deadline = time.monotonic() + timeout
+        deadline = float(self._monotonic_clock()) + timeout
         move_dispatched = False
         pose_6d = (
             target[0],
@@ -410,7 +418,15 @@ class ControlNode(Node):
                 res.result_code = MoveTo.Response.STOPPED
                 res.message = 'Stopped'
                 return res
-            remaining = deadline - time.monotonic()
+            reason = self._check_interference()
+            if reason is not None:
+                res.result_code = MoveTo.Response.FAILED
+                res.message = reason
+                self.get_logger().warning(
+                    f'MoveTo blocked by interference: {reason}'
+                )
+                return res
+            remaining = deadline - float(self._monotonic_clock())
             if remaining <= 0.0:
                 res.result_code = MoveTo.Response.TIMEOUT
                 res.message = f'MoveTo timeout ({timeout}s)'
@@ -438,16 +454,30 @@ class ControlNode(Node):
             res.message = 'Stopped'
             return res
 
-        remaining = max(0.0, deadline - time.monotonic())
+        remaining = max(0.0, deadline - float(self._monotonic_clock()))
         wait_code = self._waiter.wait(target, remaining)
-        res.result_code = wait_code
         if wait_code == WAIT_OK:
+            res.result_code = MoveTo.Response.OK
             res.message = 'Arrived'
         elif wait_code == WAIT_STOPPED:
+            res.result_code = MoveTo.Response.STOPPED
             res.message = 'Stopped'
+        elif wait_code == WAIT_FAILED:
+            reason = self._waiter.last_failure_reason or 'INTERFERENCE'
+            self._try_stop(timeout=INTERFERENCE_STOP_TIMEOUT_S)
+            if self._is_move_stopped():
+                res.result_code = MoveTo.Response.STOPPED
+                res.message = 'Stopped'
+                return res
+            self.get_logger().warning(
+                f'MoveTo aborted by interference: {reason}'
+            )
+            res.result_code = MoveTo.Response.FAILED
+            res.message = reason
         else:
             # 도착 대기 타임아웃 시 로봇이 계속 움직이지 않도록 정지 명령을 시도(실패 무시)
             self._try_stop()
+            res.result_code = MoveTo.Response.TIMEOUT
             res.message = f'Arrival timeout ({timeout}s)'
         return res
 
@@ -537,6 +567,27 @@ class ControlNode(Node):
                     Gripper.Response.STOPPED,
                     Gripper.Response.GRIP_UNKNOWN,
                     'Stopped',
+                )
+            reason = self._check_interference()
+            if reason is not None:
+                self._try_stop(timeout=INTERFERENCE_STOP_TIMEOUT_S)
+                if (
+                    self._stop_seq != start_stop_seq
+                    or self._shutting_down
+                    or not rclpy.ok()
+                ):
+                    return (
+                        Gripper.Response.STOPPED,
+                        Gripper.Response.GRIP_UNKNOWN,
+                        'Stopped',
+                    )
+                self.get_logger().warning(
+                    f'Gripper wait aborted by interference: {reason}'
+                )
+                return (
+                    Gripper.Response.FAILED,
+                    Gripper.Response.GRIP_UNKNOWN,
+                    reason,
                 )
             fault, status = self._cmd.get_gripper_motion_done()
             if fault != 0 or status == 3:

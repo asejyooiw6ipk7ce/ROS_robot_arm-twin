@@ -7,7 +7,8 @@
 # 실제로 목표 위치(x, y, z, rz)에 도달했는지 판정한다.
 #   - ROS Node를 상속하지 않는 순수 파이썬 클래스다. 최신 상태 조회 함수(state_getter)와
 #     시계(clock)·대기 함수(sleep_fn)를 주입받아 ROS 없이 pytest로 즉시 검증할 수 있다.
-#   - 반환 코드는 MoveTo.srv의 result_code 상수(OK=0, STOPPED=1, TIMEOUT=3)와 일치한다.
+#   - 반환 코드는 MoveTo.srv의 result_code 상수
+#     (OK=0, STOPPED=1, TIMEOUT=3, FAILED=4)와 일치한다.
 
 from collections.abc import Callable, Sequence
 import math
@@ -18,6 +19,7 @@ from typing import Any, Optional
 WAIT_OK = 0
 WAIT_STOPPED = 1
 WAIT_TIMEOUT = 3
+WAIT_FAILED = 4
 
 
 def _angle_diff_deg(a: float, b: float) -> float:
@@ -61,7 +63,9 @@ class ArrivalWaiter:
     #    도착하지 않은 것이므로 카운트를 올리지 않고 건너뛴다.
     # 3. robot_motion_done == 1 이고 (x, y, z, rz) 오차가 모두 tol 이하인 새 메시지가
     #    연속 n_stable번 확인되면 WAIT_OK(0)를 반환한다.
-    # 4. 대기 중 stop_checker()가 True면 즉시 WAIT_STOPPED(1), 시간 초과 시 WAIT_TIMEOUT(3)를 반환한다.
+    # 4. 대기 중 stop_checker()가 True면 즉시 WAIT_STOPPED(1),
+    #    interference_checker()가 사유를 반환하면 WAIT_FAILED(4),
+    #    시간 초과 시 WAIT_TIMEOUT(3)를 반환한다.
 
     def __init__(
         self,
@@ -69,6 +73,7 @@ class ArrivalWaiter:
         n_stable: int = 3,
         state_getter: Optional[Callable[[], Any]] = None,
         stop_checker: Optional[Callable[[], bool]] = None,
+        interference_checker: Optional[Callable[[], Optional[str]]] = None,
         poll_interval: float = 0.05,
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -90,16 +95,24 @@ class ArrivalWaiter:
         self._n_stable = n_stable_val
         self._state_getter = state_getter or (lambda: None)
         self._stop_checker = stop_checker
+        self._interference_checker = interference_checker
+        self._last_failure_reason: Optional[str] = None
         self._poll_interval = poll_val
         self._clock = clock
         self._sleep = sleep_fn
 
+    @property
+    def last_failure_reason(self) -> Optional[str]:
+        """Return interference reason from the most recent WAIT_FAILED result."""
+        return self._last_failure_reason
+
     def wait(self, target: Sequence[float], timeout: float) -> int:
-        """Wait for target arrival and return WAIT_OK, WAIT_STOPPED, or WAIT_TIMEOUT."""
+        """Wait for target arrival and return WAIT_* status code."""
         timeout_val = float(timeout)
         if not math.isfinite(timeout_val) or timeout_val < 0.0:
             raise ValueError(f'Invalid timeout: {timeout!r}')
 
+        self._last_failure_reason = None
         goal = [float(v) for v in target]
         deadline = float(self._clock()) + timeout_val
         stable = 0
@@ -109,6 +122,15 @@ class ArrivalWaiter:
             # 외부(Stop.srv 등)에서 정지 요청이 들어오면 즉시 대기 중단
             if self._stop_checker is not None and self._stop_checker():
                 return WAIT_STOPPED
+
+            # 외부 간섭(ESTOP·MANUAL_MODE·LINK_LOST) 감지 시 즉시 중단 (Stop 우선 유지)
+            if self._interference_checker is not None:
+                reason = self._interference_checker()
+                if reason is not None:
+                    if self._stop_checker is not None and self._stop_checker():
+                        return WAIT_STOPPED
+                    self._last_failure_reason = reason
+                    return WAIT_FAILED
 
             msg = self._state_getter()
             # 새 메시지 객체가 도착했을 때만 판정 수행 (같은 샘플 중복 카운트 방지)

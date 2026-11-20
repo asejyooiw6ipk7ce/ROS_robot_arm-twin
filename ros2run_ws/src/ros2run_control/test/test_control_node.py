@@ -550,6 +550,7 @@ def test_gripper_close_poll_timeout_returns_timeout():
 
     def advance(dt):
         clock['t'] += dt
+        _feed_pose(node)
 
     node._sleep = advance
     try:
@@ -992,5 +993,264 @@ def test_recover_allows_link_lost_for_delayed_driver_recovery(scenario):
 
         assert res.result_code == Recover.Response.OK
         assert client.commands[0] == 'ResetAllError()'
+    finally:
+        node.destroy_node()
+
+
+def test_interference_during_register_cart_skips_move_command():
+    """Verify interference appearing during CARTPoint skips MoveJ/L send."""
+    node, client = _make_node()
+    try:
+        def handler(cmd_str):
+            if cmd_str.startswith('CARTPoint('):
+                _feed_pose(node, done=0, emg=1)
+            return SimpleNamespace(cmd_res='0')
+
+        client._handler = handler
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=5.0,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.FAILED
+        assert res.message == REASON_ESTOP
+        assert client.commands == ['CARTPoint(1,150,-100,200,180,0,30)']
+    finally:
+        node.destroy_node()
+
+
+def test_move_to_aborts_immediately_on_estop_during_wait():
+    """Verify MoveTo aborts immediately with FAILED on emg=1 without waiting timeout."""
+    node, client = _make_node(feed_state=False)
+    clock = {'t': 0.0}
+    node._monotonic_clock = lambda: clock['t']
+    node._waiter._clock = lambda: clock['t']
+    _feed_pose(node, done=0)
+
+    def step(dt):
+        clock['t'] += dt
+        if clock['t'] >= 0.1:
+            _feed_pose(node, done=0, emg=1)
+
+    node._waiter._sleep = step
+    try:
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=30.0,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.FAILED
+        assert res.message == REASON_ESTOP
+        assert clock['t'] < 1.0
+        assert client.commands.count('StopMotion()') == 1
+    finally:
+        node.destroy_node()
+
+
+def test_move_to_aborts_and_sends_stop_on_manual_mode_during_wait():
+    """Verify MoveTo sends StopMotion and returns FAILED when robot_mode becomes 1."""
+    node, client = _make_node()
+    node._waiter._sleep = lambda _dt: _feed_pose(node, done=0, robot_mode=1)
+    try:
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_J,
+            speed=10.0,
+            timeout_s=30.0,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.FAILED
+        assert res.message == REASON_MANUAL_MODE
+        assert client.commands.count('StopMotion()') == 1
+    finally:
+        node.destroy_node()
+
+
+def test_move_to_aborts_on_link_lost_during_wait():
+    """Verify MoveTo sends StopMotion and returns FAILED when state stops arriving."""
+    node, client = _make_node(feed_state=False)
+    clock = {'t': 0.0}
+    node._monotonic_clock = lambda: clock['t']
+    node._waiter._clock = lambda: clock['t']
+    _feed_pose(node, done=0)
+
+    def advance_stale(_dt):
+        clock['t'] += 0.5
+
+    node._waiter._sleep = advance_stale
+    try:
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=30.0,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.FAILED
+        assert res.message == REASON_LINK_LOST
+        assert clock['t'] < 5.0
+        assert client.commands.count('StopMotion()') == 1
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize('stop_outcome', ['error', 'hang'])
+def test_move_to_interference_stop_failure_does_not_delay_return(stop_outcome):
+    """Verify failed or hanging StopMotion on interference still returns promptly."""
+    def handler(cmd_str):
+        if cmd_str == 'StopMotion()':
+            return None if stop_outcome == 'hang' else SimpleNamespace(cmd_res='14')
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
+    node._waiter._sleep = lambda _dt: _feed_pose(node, done=0, emg=1)
+    try:
+        t0 = time.monotonic()
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=10.0,
+        )
+        res = node.on_move_to(req)
+        elapsed = time.monotonic() - t0
+
+        assert res.result_code == MoveTo.Response.FAILED
+        assert res.message == REASON_ESTOP
+        assert 'StopMotion()' in client.commands
+        assert elapsed < (0.2 if stop_outcome == 'error' else 1.0)
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize('race_stage', ['in_wait', 'during_stop_send'])
+def test_move_to_stop_takes_precedence_over_concurrent_interference(race_stage):
+    """Verify STOPPED wins if /control/stop arrives alongside external interference."""
+    node, _ = _make_node()
+    raced = {'done': False}
+
+    def handler(cmd_str):
+        if (
+            race_stage == 'during_stop_send'
+            and cmd_str == 'StopMotion()'
+            and not raced['done']
+        ):
+            raced['done'] = True
+            node.on_stop(Stop.Request())
+        return SimpleNamespace(cmd_res='0')
+
+    node._cmd._client._handler = handler
+
+    def inject(_dt):
+        _feed_pose(node, done=0, emg=1)
+        if race_stage == 'in_wait':
+            node.on_stop(Stop.Request())
+
+    node._waiter._sleep = inject
+    try:
+        req = MoveTo.Request(
+            x=150.0,
+            y=-100.0,
+            z=200.0,
+            rz=30.0,
+            mode=MoveTo.Request.MODE_L,
+            speed=10.0,
+            timeout_s=10.0,
+        )
+        res = node.on_move_to(req)
+
+        assert res.result_code == MoveTo.Response.STOPPED
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize(
+    'scenario, expected_reason',
+    [
+        ('estop', REASON_ESTOP),
+        ('manual_mode', REASON_MANUAL_MODE),
+        ('link_lost', REASON_LINK_LOST),
+    ],
+)
+def test_gripper_wait_aborts_on_interference_and_respects_stop_priority(
+    scenario, expected_reason
+):
+    """Verify Gripper CLOSE wait aborts with StopMotion and FAILED on interference."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperMotionDone()':
+            return SimpleNamespace(cmd_res='0,0,0')
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler, feed_state=False)
+    clock = {'t': 0.0}
+    node._monotonic_clock = lambda: clock['t']
+    _feed_pose(node)
+
+    def step(_dt):
+        clock['t'] += 0.5
+        if scenario == 'estop':
+            _feed_pose(node, emg=1)
+        elif scenario == 'manual_mode':
+            _feed_pose(node, robot_mode=1)
+
+    node._sleep = step
+    try:
+        res = node.on_gripper(
+            Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0)
+        )
+
+        assert res.result_code == Gripper.Response.FAILED
+        assert res.grip_state == Gripper.Response.GRIP_UNKNOWN
+        assert res.message == expected_reason
+        assert clock['t'] < 3.0
+        assert client.commands.count('StopMotion()') == 1
+    finally:
+        node.destroy_node()
+
+
+def test_gripper_wait_stop_takes_precedence_over_interference():
+    """Verify Gripper CLOSE returns STOPPED when Stop occurs with interference."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperMotionDone()':
+            return SimpleNamespace(cmd_res='0,0,0')
+        return SimpleNamespace(cmd_res='0')
+
+    node, _ = _make_node(handler=handler)
+
+    def inject(_dt):
+        _feed_pose(node, emg=1)
+        node.on_stop(Stop.Request())
+
+    node._sleep = inject
+    try:
+        res = node.on_gripper(
+            Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0)
+        )
+
+        assert res.result_code == Gripper.Response.STOPPED
+        assert res.grip_state == Gripper.Response.GRIP_UNKNOWN
     finally:
         node.destroy_node()
