@@ -79,8 +79,17 @@ def _ros_context():
                 os.environ[key] = val
 
 
+_TEST_GUARD_OVERRIDES = [
+    Parameter('z_min', value=50.0),
+    Parameter('xy_bounds', value=[-700.0, 700.0, -700.0, 700.0]),
+]
+
+
 def _make_node(handler=None, service_ready: bool = True):
-    node = ControlNode(auto_init=False)
+    node = ControlNode(
+        auto_init=False,
+        parameter_overrides=list(_TEST_GUARD_OVERRIDES),
+    )
     fake_client = FakeCmdClient(handler=handler, service_ready=service_ready)
     node._client = fake_client
     node._cmd._client = fake_client
@@ -630,10 +639,30 @@ def test_recover_surfaces_init_failure_reason_and_preserves_stop_seq():
 )
 def test_invalid_ros_parameter_overrides_raise_value_error(param_name, value):
     """Verify invalid startup ROS parameters fail fast with ValueError."""
+    overrides = [
+        p for p in _TEST_GUARD_OVERRIDES if p.name != param_name
+    ] + [Parameter(param_name, value=value)]
     with pytest.raises(ValueError):
         ControlNode(
             auto_init=False,
-            parameter_overrides=[Parameter(param_name, value=value)],
+            parameter_overrides=overrides,
+        )
+
+
+@pytest.mark.parametrize(
+    'overrides',
+    [
+        [],
+        [Parameter('z_min', value=50.0)],
+        [Parameter('xy_bounds', value=[-700.0, 700.0, -700.0, 700.0])],
+    ],
+)
+def test_missing_safety_parameters_reject_startup(overrides):
+    """Verify ControlNode refuses startup when required safety params are omitted."""
+    with pytest.raises(ValueError):
+        ControlNode(
+            auto_init=False,
+            parameter_overrides=overrides,
         )
 
 
@@ -710,7 +739,10 @@ def test_executor_auto_init_completes_before_services_ready():
     fr5_thread = threading.Thread(target=fr5_executor.spin, daemon=True)
     fr5_thread.start()
 
-    control_node = ControlNode(auto_init=True)
+    control_node = ControlNode(
+        auto_init=True,
+        parameter_overrides=list(_TEST_GUARD_OVERRIDES),
+    )
     ctrl_executor = MultiThreadedExecutor(num_threads=4)
     ctrl_executor.add_node(control_node)
     ctrl_thread = threading.Thread(target=ctrl_executor.spin, daemon=True)
@@ -748,7 +780,10 @@ def test_executor_move_to_arrival_and_concurrent_stop():
     fr5_thread = threading.Thread(target=fr5_executor.spin, daemon=True)
     fr5_thread.start()
 
-    control_node = ControlNode(auto_init=True)
+    control_node = ControlNode(
+        auto_init=True,
+        parameter_overrides=list(_TEST_GUARD_OVERRIDES),
+    )
     ctrl_executor = MultiThreadedExecutor(num_threads=4)
     ctrl_executor.add_node(control_node)
     ctrl_thread = threading.Thread(target=ctrl_executor.spin, daemon=True)

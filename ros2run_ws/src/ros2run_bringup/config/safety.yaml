@@ -1,0 +1,8 @@
+# 작업영역 안전 가드 파라미터 (ControlNode 및 mock_control 공용)
+# 주의: xy_bounds는 테이블 위치 고정 전 임시값
+/**:
+  ros__parameters:
+    # base_link 기준, 단위: mm (tool_num=1 TCP 기준)
+    # 실측: 2.5cm 블록 파지 하한 -11.5mm, 테이블 표면 약 -24.5mm -> 테이블 위 약 9.5mm 여유
+    z_min: -15.0
+    xy_bounds: [-700.0, 700.0, -700.0, 700.0]  # 테이블 고정 전 임시값 [x_min, x_max, y_min, y_max]

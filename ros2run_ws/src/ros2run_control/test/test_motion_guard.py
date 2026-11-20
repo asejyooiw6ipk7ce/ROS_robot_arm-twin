@@ -65,11 +65,23 @@ def test_init_rejects_invalid_guard_config(z_min, xy_bounds):
         MotionGuard(z_min=z_min, xy_bounds=xy_bounds)
 
 
-def test_default_control_yaml_bounds_are_valid():
-    """Verify config/control.yaml contains valid z_min and xy_bounds."""
-    yaml_path = Path(__file__).resolve().parents[1] / 'config' / 'control.yaml'
-    data = yaml.safe_load(yaml_path.read_text(encoding='utf-8'))
-    params = data['/**']['ros__parameters']
+def test_safety_yaml_bounds_are_valid_and_not_duplicated_in_control_yaml():
+    """Verify bringup safety.yaml bounds are valid and absent in control.yaml."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    safety_yaml_path = (
+        pkg_root.parent / 'ros2run_bringup' / 'config' / 'safety.yaml'
+    )
+    safety_data = yaml.safe_load(safety_yaml_path.read_text(encoding='utf-8'))
+    safety_params = safety_data['/**']['ros__parameters']
 
-    guard = MotionGuard(z_min=params['z_min'], xy_bounds=params['xy_bounds'])
-    assert guard.validate([0.0, 0.0, params['z_min'], 0.0]) is True
+    guard = MotionGuard(
+        z_min=safety_params['z_min'],
+        xy_bounds=safety_params['xy_bounds'],
+    )
+    assert guard.validate([0.0, 0.0, safety_params['z_min'], 0.0]) is True
+
+    control_yaml_path = pkg_root / 'config' / 'control.yaml'
+    control_data = yaml.safe_load(control_yaml_path.read_text(encoding='utf-8'))
+    control_params = control_data['/**']['ros__parameters']
+    assert 'z_min' not in control_params
+    assert 'xy_bounds' not in control_params
