@@ -1211,9 +1211,7 @@ def test_move_to_stop_takes_precedence_over_concurrent_interference(race_stage):
         ('link_lost', REASON_LINK_LOST),
     ],
 )
-def test_gripper_wait_aborts_on_interference_and_respects_stop_priority(
-    scenario, expected_reason
-):
+def test_gripper_wait_aborts_on_interference(scenario, expected_reason):
     """Verify Gripper CLOSE wait aborts with StopMotion and FAILED on interference."""
     def handler(cmd_str):
         if cmd_str == 'GetGripperMotionDone()':
