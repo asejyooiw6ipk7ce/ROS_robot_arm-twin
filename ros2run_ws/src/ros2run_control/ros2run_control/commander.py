@@ -54,6 +54,33 @@ def parse_response(instruction: str, cmd_res: Optional[str]) -> list[str]:
     return parts[1:]
 
 
+def parse_gripper_activate_status(
+    tokens: Sequence[str],
+    gripper_index: int = 1,
+) -> bool:
+    """Parse GetGripperActivateStatus tokens and return True if active."""
+    # TODO(실기 확인): command_server.cpp는 '0,<fault>,<status>'를 반환한다.
+    # robot.h 문서상 status는 bit0~bit15가 그리퍼 0~15에 대응(1번=bit1=2)하나,
+    # DH PGEA-100-40 실기에서 1 또는 2 어느 쪽이 오는지 확인 전까지 둘 다 허용한다.
+    if len(tokens) != 2:
+        raise FR5Error(f'Unexpected gripper activate payload: {tokens!r}')
+    try:
+        fault = int(tokens[0])
+        status = int(tokens[1])
+    except ValueError as exc:
+        raise FR5Error(f'Invalid gripper activate payload: {tokens!r}') from exc
+
+    if fault != 0 or status < 0:
+        raise FR5Error(
+            f'Gripper activate status fault: fault={fault}, status={status}'
+        )
+    idx = int(gripper_index)
+    if idx < 1:
+        raise ValueError(f'gripper_index must be >= 1, got {gripper_index!r}')
+    bit_mask = 1 << idx
+    return bool(status & bit_mask) or (idx == 1 and status == 1)
+
+
 def _format_number(value: float) -> str:
     """Format a finite number without scientific notation for command_server regex."""
     # str(1e-05)는 '1e-05'처럼 지수 표기가 되어 command_server 정규식이 거부할 수 있으므로
@@ -279,6 +306,11 @@ class FairinoCommander:
             return int(parts[0]), int(parts[1])
         except ValueError as exc:
             raise FR5Error(f'Invalid gripper feedback: {parts!r}') from exc
+
+    def is_gripper_activated(self, timeout: float = 5.0) -> bool:
+        """Query whether the configured gripper is already activated."""
+        tokens = self.send('GetGripperActivateStatus()', timeout=timeout)
+        return parse_gripper_activate_status(tokens, self.gripper_index)
 
     def stop(self, timeout: float = 3.0) -> list[str]:
         """Send robot motion stop command."""

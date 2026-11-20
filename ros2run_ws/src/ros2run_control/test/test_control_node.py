@@ -130,8 +130,13 @@ def _feed_pose(
 
 
 def test_init_robot_sends_enable_sequence_and_activates_gripper():
-    """Verify _init_robot sends Mode, RobotEnable, SetSpeed, and ActGripper."""
-    node, client = _make_node()
+    """Verify _init_robot activates gripper when GetGripperActivateStatus is inactive."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperActivateStatus()':
+            return SimpleNamespace(cmd_res='0,0,0')
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
     sleeps: list[float] = []
     node._sleep = sleeps.append
     try:
@@ -140,6 +145,7 @@ def test_init_robot_sends_enable_sequence_and_activates_gripper():
             'Mode(0)',
             'RobotEnable(1)',
             'SetSpeed(10)',
+            'GetGripperActivateStatus()',
             'ActGripper(1,1)',
         ]
         assert sleeps == [1.0]
@@ -585,8 +591,13 @@ def test_gripper_close_poll_interrupted_by_stop_returns_stopped():
 
 
 def test_recover_resets_errors_and_reinitializes_robot():
-    """Verify on_recover sends ResetAllError, gripper reset, and activation."""
-    node, client = _make_node()
+    """Verify on_recover resets errors and activates gripper when inactive."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperActivateStatus()':
+            return SimpleNamespace(cmd_res='0,0,0')
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
     sleeps: list[float] = []
     node._sleep = sleeps.append
     try:
@@ -598,6 +609,7 @@ def test_recover_resets_errors_and_reinitializes_robot():
             'Mode(0)',
             'RobotEnable(1)',
             'SetSpeed(10)',
+            'GetGripperActivateStatus()',
             'ActGripper(1,0)',
             'ActGripper(1,1)',
         ]
@@ -706,10 +718,13 @@ class _FakeFR5Node(Node):
         )
 
     def _on_cmd(self, req, res):
-        """Record received command and reply success."""
+        """Record received command and reply status/success."""
         with self._lock:
             self.commands.append(req.cmd_str)
-        res.cmd_res = '0'
+        if req.cmd_str == 'GetGripperActivateStatus()':
+            res.cmd_res = '0,0,0'
+        else:
+            res.cmd_res = '0'
         return res
 
     def recorded_commands(self) -> list[str]:
@@ -774,6 +789,7 @@ def test_executor_auto_init_completes_before_services_ready():
             'Mode(0)',
             'RobotEnable(1)',
             'SetSpeed(10)',
+            'GetGripperActivateStatus()',
             'ActGripper(1,1)',
         ]
     finally:
@@ -1252,5 +1268,124 @@ def test_gripper_wait_stop_takes_precedence_over_interference():
 
         assert res.result_code == Gripper.Response.STOPPED
         assert res.grip_state == Gripper.Response.GRIP_UNKNOWN
+    finally:
+        node.destroy_node()
+
+
+class _SpyLogger:
+    """Minimal logger test double capturing info and warning messages."""
+
+    def __init__(self) -> None:
+        """Initialize log message buffers."""
+        self.infos: list[str] = []
+        self.warnings: list[str] = []
+
+    def info(self, msg: str) -> None:
+        """Record an info log message."""
+        self.infos.append(msg)
+
+    def warning(self, msg: str) -> None:
+        """Record a warning log message."""
+        self.warnings.append(msg)
+
+    def error(self, msg: str) -> None:
+        """Ignore error logs in activation-status spy."""
+        del msg
+
+
+@pytest.mark.parametrize('status_reply', ['0,0,1', '0,0,2'])
+def test_init_robot_skips_act_gripper_when_already_activated(
+    monkeypatch, status_reply
+):
+    """Verify _init_robot skips ActGripper and logs INFO when gripper is active."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperActivateStatus()':
+            return SimpleNamespace(cmd_res=status_reply)
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
+    spy = _SpyLogger()
+    monkeypatch.setattr(node, 'get_logger', lambda: spy)
+    sleeps: list[float] = []
+    node._sleep = sleeps.append
+    try:
+        assert node._init_robot() is True
+        assert client.commands == [
+            'Mode(0)',
+            'RobotEnable(1)',
+            'SetSpeed(10)',
+            'GetGripperActivateStatus()',
+        ]
+        assert sleeps == []
+        assert any('skipping ActGripper' in msg for msg in spy.infos)
+        assert spy.warnings == []
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize(
+    'bad_reply',
+    [
+        '-1',
+        'Command error:invalid fucntion name',
+        '0,0',
+        '0,1,1',
+        '0,a,b',
+    ],
+)
+def test_init_robot_falls_back_to_act_gripper_with_warning_on_status_failure(
+    monkeypatch, bad_reply
+):
+    """Verify status query failure falls back to ActGripper(1,1) with WARN log."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperActivateStatus()':
+            return SimpleNamespace(cmd_res=bad_reply)
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
+    spy = _SpyLogger()
+    monkeypatch.setattr(node, 'get_logger', lambda: spy)
+    sleeps: list[float] = []
+    node._sleep = sleeps.append
+    try:
+        assert node._init_robot() is True
+        assert client.commands == [
+            'Mode(0)',
+            'RobotEnable(1)',
+            'SetSpeed(10)',
+            'GetGripperActivateStatus()',
+            'ActGripper(1,1)',
+        ]
+        assert sleeps == [1.0]
+        assert any('GetGripperActivateStatus failed' in msg for msg in spy.warnings)
+    finally:
+        node.destroy_node()
+
+
+def test_recover_skips_gripper_reactivation_when_already_activated(monkeypatch):
+    """Verify on_recover skips ActGripper reset/activation when already active."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperActivateStatus()':
+            return SimpleNamespace(cmd_res='0,0,2')
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
+    spy = _SpyLogger()
+    monkeypatch.setattr(node, 'get_logger', lambda: spy)
+    sleeps: list[float] = []
+    node._sleep = sleeps.append
+    try:
+        res = node.on_recover(Recover.Request())
+
+        assert res.result_code == Recover.Response.OK
+        assert client.commands == [
+            'ResetAllError()',
+            'Mode(0)',
+            'RobotEnable(1)',
+            'SetSpeed(10)',
+            'GetGripperActivateStatus()',
+        ]
+        assert sleeps == []
+        assert any('skipping ActGripper' in msg for msg in spy.infos)
     finally:
         node.destroy_node()

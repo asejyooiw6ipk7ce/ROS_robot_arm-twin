@@ -315,6 +315,17 @@ class ControlNode(Node):
             self._feedback_max_age_s,
         )
 
+    def _check_gripper_activated(self) -> bool:
+        """Query gripper activation status; return False on error with a warning."""
+        try:
+            return self._cmd.is_gripper_activated()
+        except FR5Error as exc:
+            self.get_logger().warning(
+                f'GetGripperActivateStatus failed ({exc}); '
+                'falling back to ActGripper'
+            )
+            return False
+
     def _init_robot(self, *, reset_gripper: bool = False) -> bool:
         """Enable robot in auto mode, set global speed, and activate gripper."""
         # command_server가 아직 안 떠 있을 수 있으므로 짧게 대기 후 없으면 경고만 남김
@@ -330,11 +341,17 @@ class ControlNode(Node):
 
         try:
             self._cmd.enable(global_speed=self._global_speed)
-            if reset_gripper:
-                self._cmd.act_gripper(0)
+            # 이미 활성화된 그리퍼를 다시 ActGripper 하면 쥐고 있던 물체가 떨어지므로 생략
+            if self._check_gripper_activated():
+                self.get_logger().info(
+                    'Gripper already activated; skipping ActGripper'
+                )
+            else:
+                if reset_gripper:
+                    self._cmd.act_gripper(0)
+                    self._sleep(GRIPPER_ACT_WAIT_S)
+                self._cmd.act_gripper(1)
                 self._sleep(GRIPPER_ACT_WAIT_S)
-            self._cmd.act_gripper(1)
-            self._sleep(GRIPPER_ACT_WAIT_S)
         except FR5Error as exc:
             self._last_init_error = str(exc)
             self.get_logger().error(f'Robot init failed: {exc}')

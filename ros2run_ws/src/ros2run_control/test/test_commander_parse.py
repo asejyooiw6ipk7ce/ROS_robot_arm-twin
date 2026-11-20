@@ -2,7 +2,12 @@
 
 import pytest
 
-from ros2run_control.commander import build_command, FR5Error, parse_response
+from ros2run_control.commander import (
+    build_command,
+    FR5Error,
+    parse_gripper_activate_status,
+    parse_response,
+)
 
 
 def test_build_command_formats_arguments():
@@ -47,3 +52,38 @@ def test_parse_response_errors(raw):
     """Verify invalid, empty, or nonzero responses raise FR5Error."""
     with pytest.raises(FR5Error):
         parse_response('TestCmd()', raw)
+
+
+@pytest.mark.parametrize(
+    'tokens, gripper_index, expected',
+    [
+        (['0', '0'], 1, False),
+        (['0', '1'], 1, True),
+        (['0', '2'], 1, True),
+        (['0', '3'], 1, True),
+        (['0', '4'], 1, False),
+        (['0', '4'], 2, True),
+        (['0', '1'], 2, False),
+    ],
+)
+def test_parse_gripper_activate_status_valid(tokens, gripper_index, expected):
+    """Verify GetGripperActivateStatus tokens decode activation bit or flag."""
+    assert parse_gripper_activate_status(tokens, gripper_index) is expected
+
+
+@pytest.mark.parametrize(
+    'tokens',
+    [
+        [],
+        ['0'],
+        ['0', '1', '2'],
+        ['0', 'abc'],
+        ['bad', '1'],
+        ['1', '1'],
+        ['0', '-1'],
+    ],
+)
+def test_parse_gripper_activate_status_errors(tokens):
+    """Verify malformed or nonzero-fault activation tokens raise FR5Error."""
+    with pytest.raises(FR5Error):
+        parse_gripper_activate_status(tokens, 1)
