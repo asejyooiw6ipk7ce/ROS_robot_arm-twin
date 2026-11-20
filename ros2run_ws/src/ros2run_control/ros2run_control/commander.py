@@ -59,9 +59,8 @@ def parse_gripper_activate_status(
     gripper_index: int = 1,
 ) -> bool:
     """Parse GetGripperActivateStatus tokens and return True if active."""
-    # TODO(실기 확인): command_server.cpp는 '0,<fault>,<status>'를 반환한다.
-    # robot.h 문서상 status는 bit0~bit15가 그리퍼 0~15에 대응(1번=bit1=2)하나,
-    # DH PGEA-100-40 실기에서 1 또는 2 어느 쪽이 오는지 확인 전까지 둘 다 허용한다.
+    # FR5 v3.9.7 + DH PGEA-100-40 실기 확인: 미활성 '0,0,0', 활성 '0,0,1'
+    # 다중 그리퍼 bitmask(1 << gripper_index) 호환도 함께 유지한다.
     if len(tokens) != 2:
         raise FR5Error(f'Unexpected gripper activate payload: {tokens!r}')
     try:

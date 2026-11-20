@@ -49,17 +49,19 @@ ros2 launch ros2run_bringup control.launch.py
 복구 순서:
 1. 물리 E-Stop 버튼을 돌려서 해제한다.
 2. **제어박스 전원을 껐다가 다시 켠다(재부팅 필수).**
-3. `ros2_cmd_server`가 재연결되고 `/nonrt_state_data`가 수신되는지 확인한다.
-4. **그리퍼에 물려 있는 물체를 미리 제거한다.** (제어박스 재부팅 후에는 그리퍼가 미활성 상태이므로 초기화 시 `ActGripper(1,1)`이 실행되며 그리퍼가 열린다.)
-5. 상위 시스템 `RESET` (`-> /control/recover -> HOMING`)을 실행한다.
+3. `ros2_cmd_server` 자동 재연결(`/nonrt_state_data` 및 XML-RPC 복구)을 확인한다.
+4. **웹 UI에서 자동 모드(`robot_mode: 0`)로 전환한다.** (제어박스는 재부팅 직후 기본 수동 모드 `robot_mode: 1`로 부팅되며, 수동 상태에서는 `/control/recover`가 `MANUAL_MODE`로 차단된다.)
+5. **그리퍼에 물려 있는 물체를 미리 제거한다.** (재부팅 후 그리퍼 미활성 `'0,0,0'` 상태이므로 초기화 시 `ActGripper(1,1)`이 실행되며 그리퍼가 열린다.)
+6. 상위 시스템 `RESET` (`-> /control/recover -> HOMING`)을 실행한다.
 
-참고: 제어박스 재부팅 없이 `control_node`만 재기동하거나 `/control/recover`를 호출할 때는 `GetGripperActivateStatus()`로 이미 활성화된 그리퍼의 `ActGripper` 재호출을 생략해 파지 물체 낙하를 막는다(명령 미지원·파싱 실패 시 경고 로그 후 기존 `ActGripper`를 실행).
+참고: 제어박스 재부팅 없이 `control_node`만 재기동하거나 `/control/recover`를 호출할 때는 `GetGripperActivateStatus()`(실기 확인: 미활성 `'0,0,0'`, 활성 `'0,0,1'`)로 이미 활성화된 그리퍼의 `ActGripper` 재호출을 생략해 파지 물체 낙하를 막는다(명령 미지원·파싱 실패 시 경고 로그 후 기존 `ActGripper`를 실행).
 
 ---
 
 ## 웹앱 수동 모드 티칭 주의사항
 
 - 웹앱 수동 모드(`robot_mode: 1`)로 티칭하는 동안에는 **`control_node`를 새로 기동하거나 `/control/recover`를 호출하지 않는다.** (기동 초기화의 `Mode(0)`이 컨트롤러를 자동 모드로 전환하며, 이미 실행 중인 노드의 `/control/recover`는 `MANUAL_MODE`로 차단된다.)
+- 실기 확인 결과 FR5 v3.9.7 웹앱은 자동 이동 중 수동 모드 전환을 즉시 적용하지 않고 현재 이동 종료 후 `robot_mode: 1`로 전환하며, 전환 직후부터 `control_node`가 후속 `/control/move_to`·`/control/gripper`·`/control/recover`를 `FAILED(4), MANUAL_MODE`로 차단한다.
 - 실기 확인 결과 FR5 v3.9.7은 수동 모드(`robot_mode: 1`)에서도 XML-RPC `MoveJ`를 차단하지 않고 실제로 이동시킨다. 따라서 `control_node`는 `robot_mode != 0` 상태에서 `/control/move_to`와 `/control/gripper`를 사전 차단하고 대기 중에는 즉시 중단한다.
 
 ---
