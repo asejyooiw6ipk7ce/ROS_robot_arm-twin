@@ -249,10 +249,13 @@ class FairinoCommander:
             timeout=timeout,
         )
 
-    def act_gripper(self, timeout: float = 15.0) -> list[str]:
-        """Activate the configured gripper."""
+    def act_gripper(self, act: int = 1, timeout: float = 15.0) -> list[str]:
+        """Reset (act=0) or activate (act=1) the configured gripper."""
+        act_val = int(act)
+        if act_val not in (0, 1):
+            raise ValueError(f'act must be 0 or 1, got {act!r}')
         return self.send(
-            build_command('ActGripper', self.gripper_index, 1),
+            build_command('ActGripper', self.gripper_index, act_val),
             timeout=timeout,
         )
 

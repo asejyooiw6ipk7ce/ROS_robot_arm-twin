@@ -41,6 +41,10 @@ GRIPPER_SRV = '/control/gripper'
 STOP_SRV = '/control/stop'
 RECOVER_SRV = '/control/recover'
 
+GRIPPER_ACT_WAIT_S = 1.0
+GRIPPER_DONE_TIMEOUT_S = 5.0
+GRIPPER_POLL_INTERVAL_S = 0.1
+
 
 class ControlNode(Node):
     """ROS 2 control node for FR5 robot arm and gripper services."""
@@ -104,6 +108,8 @@ class ControlNode(Node):
         self._last_init_error = ''
         self._services_registered = False
         self._init_timer = None
+        self._monotonic_clock = time.monotonic
+        self._sleep = time.sleep
 
         # 파라미터 검증(MotionGuard, ArrivalWaiter 포함)을 마친 뒤 ROS 인터페이스를 생성한다
         self._guard = MotionGuard(z_min=z_min, xy_bounds=xy_bounds)
@@ -262,7 +268,7 @@ class ControlNode(Node):
         """Update cached RobotNonrtState message from subscription."""
         self._latest_state = msg
 
-    def _init_robot(self) -> bool:
+    def _init_robot(self, *, reset_gripper: bool = False) -> bool:
         """Enable robot in auto mode, set global speed, and activate gripper."""
         # command_server가 아직 안 떠 있을 수 있으므로 짧게 대기 후 없으면 경고만 남김
         # (이후 command_server 기동 뒤 Recover 서비스로 재초기화 가능)
@@ -277,7 +283,11 @@ class ControlNode(Node):
 
         try:
             self._cmd.enable(global_speed=self._global_speed)
-            self._cmd.act_gripper()
+            if reset_gripper:
+                self._cmd.act_gripper(0)
+                self._sleep(GRIPPER_ACT_WAIT_S)
+            self._cmd.act_gripper(1)
+            self._sleep(GRIPPER_ACT_WAIT_S)
         except FR5Error as exc:
             self._last_init_error = str(exc)
             self.get_logger().error(f'Robot init failed: {exc}')
@@ -438,25 +448,10 @@ class ControlNode(Node):
                 res.message = 'Gripper opened'
                 return res
 
-            # 닫기(CLOSE) 후 파지 상태 조회:
-            # TODO(실기 확인 R5): PGEA-100-40 GetGripperMotionDone() status 코드 실기 검증
-            fault, status = self._cmd.get_gripper_motion_done()
-            if fault != 0 or status == 3:
-                res.result_code = Gripper.Response.FAILED
-                res.grip_state = Gripper.Response.GRIP_UNKNOWN
-                res.message = f'Gripper fault/drop: fault={fault}, status={status}'
-            elif status == 2:
-                res.result_code = Gripper.Response.OK
-                res.grip_state = Gripper.Response.GRIP_HOLDING
-                res.message = 'Gripper holding object'
-            elif status == 1:
-                res.result_code = Gripper.Response.OK
-                res.grip_state = Gripper.Response.GRIP_EMPTY
-                res.message = 'Gripper closed without object'
-            else:
-                res.result_code = Gripper.Response.OK
-                res.grip_state = Gripper.Response.GRIP_UNKNOWN
-                res.message = f'Gripper closed (status={status})'
+            # 닫기(CLOSE) 후 파지 상태가 확정될 때까지 폴링
+            res.result_code, res.grip_state, res.message = (
+                self._wait_gripper_done(start_stop_seq)
+            )
         except FR5TimeoutError as exc:
             res.result_code = Gripper.Response.TIMEOUT
             res.grip_state = Gripper.Response.GRIP_UNKNOWN
@@ -467,6 +462,56 @@ class ControlNode(Node):
             res.message = str(exc)
 
         return res
+
+    def _wait_gripper_done(
+        self, start_stop_seq: int
+    ) -> tuple[int, int, str]:
+        """Poll GetGripperMotionDone until closed state settles, stopped, or timeout."""
+        # TODO(실기 확인 R5): PGEA-100-40 GetGripperMotionDone() status 코드 실기 검증
+        deadline = float(self._monotonic_clock()) + GRIPPER_DONE_TIMEOUT_S
+        while True:
+            if (
+                self._stop_seq != start_stop_seq
+                or self._shutting_down
+                or not rclpy.ok()
+            ):
+                return (
+                    Gripper.Response.STOPPED,
+                    Gripper.Response.GRIP_UNKNOWN,
+                    'Stopped',
+                )
+            fault, status = self._cmd.get_gripper_motion_done()
+            if fault != 0 or status == 3:
+                return (
+                    Gripper.Response.FAILED,
+                    Gripper.Response.GRIP_UNKNOWN,
+                    f'Gripper fault/drop: fault={fault}, status={status}',
+                )
+            if status == 2:
+                return (
+                    Gripper.Response.OK,
+                    Gripper.Response.GRIP_HOLDING,
+                    'Gripper holding object',
+                )
+            if status == 1:
+                return (
+                    Gripper.Response.OK,
+                    Gripper.Response.GRIP_EMPTY,
+                    'Gripper closed without object',
+                )
+            if status != 0:
+                return (
+                    Gripper.Response.OK,
+                    Gripper.Response.GRIP_UNKNOWN,
+                    f'Gripper closed (status={status})',
+                )
+            if float(self._monotonic_clock()) >= deadline:
+                return (
+                    Gripper.Response.TIMEOUT,
+                    Gripper.Response.GRIP_UNKNOWN,
+                    f'Gripper motion timeout ({GRIPPER_DONE_TIMEOUT_S}s)',
+                )
+            self._sleep(GRIPPER_POLL_INTERVAL_S)
 
     def on_stop(
         self,
@@ -511,7 +556,7 @@ class ControlNode(Node):
             res.message = str(exc)
             return res
 
-        if not self._init_robot():
+        if not self._init_robot(reset_gripper=True):
             res.result_code = Recover.Response.FAILED
             res.message = (
                 self._last_init_error or 'Robot re-initialization failed'

@@ -67,6 +67,7 @@ def _make_node(handler=None, service_ready: bool = True):
     fake_client = FakeCmdClient(handler=handler, service_ready=service_ready)
     node._client = fake_client
     node._cmd._client = fake_client
+    node._sleep = lambda _dt: None
     return node, fake_client
 
 
@@ -90,6 +91,8 @@ def _feed_pose(
 def test_init_robot_sends_enable_sequence_and_activates_gripper():
     """Verify _init_robot sends Mode, RobotEnable, SetSpeed, and ActGripper."""
     node, client = _make_node()
+    sleeps: list[float] = []
+    node._sleep = sleeps.append
     try:
         assert node._init_robot() is True
         assert client.commands == [
@@ -98,6 +101,7 @@ def test_init_robot_sends_enable_sequence_and_activates_gripper():
             'SetSpeed(10)',
             'ActGripper(1,1)',
         ]
+        assert sleeps == [1.0]
     finally:
         node.destroy_node()
 
@@ -469,9 +473,79 @@ def test_gripper_open_and_close_states(
         node.destroy_node()
 
 
+def test_gripper_close_polls_until_holding():
+    """Verify Gripper CLOSE polls status == 0 until GRIP_HOLDING arrives."""
+    replies = iter(['0,0,0', '0,0,0', '0,0,2'])
+
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperMotionDone()':
+            return SimpleNamespace(cmd_res=next(replies))
+        return SimpleNamespace(cmd_res='0')
+
+    node, client = _make_node(handler=handler)
+    try:
+        res = node.on_gripper(
+            Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0)
+        )
+
+        assert res.result_code == Gripper.Response.OK
+        assert res.grip_state == Gripper.Response.GRIP_HOLDING
+        assert client.commands.count('GetGripperMotionDone()') == 3
+    finally:
+        node.destroy_node()
+
+
+def test_gripper_close_poll_timeout_returns_timeout():
+    """Verify Gripper CLOSE returns TIMEOUT if status stays 0 past deadline."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperMotionDone()':
+            return SimpleNamespace(cmd_res='0,0,0')
+        return SimpleNamespace(cmd_res='0')
+
+    node, _ = _make_node(handler=handler)
+    clock = {'t': 0.0}
+    node._monotonic_clock = lambda: clock['t']
+
+    def advance(dt):
+        clock['t'] += dt
+
+    node._sleep = advance
+    try:
+        res = node.on_gripper(
+            Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0)
+        )
+
+        assert res.result_code == Gripper.Response.TIMEOUT
+        assert res.grip_state == Gripper.Response.GRIP_UNKNOWN
+    finally:
+        node.destroy_node()
+
+
+def test_gripper_close_poll_interrupted_by_stop_returns_stopped():
+    """Verify Stop during GetGripperMotionDone polling returns STOPPED."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperMotionDone()':
+            return SimpleNamespace(cmd_res='0,0,0')
+        return SimpleNamespace(cmd_res='0')
+
+    node, _ = _make_node(handler=handler)
+    node._sleep = lambda _dt: node.on_stop(Stop.Request())
+    try:
+        res = node.on_gripper(
+            Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0)
+        )
+
+        assert res.result_code == Gripper.Response.STOPPED
+        assert res.grip_state == Gripper.Response.GRIP_UNKNOWN
+    finally:
+        node.destroy_node()
+
+
 def test_recover_resets_errors_and_reinitializes_robot():
-    """Verify on_recover sends ResetAllError followed by enable and ActGripper."""
+    """Verify on_recover sends ResetAllError, gripper reset, and activation."""
     node, client = _make_node()
+    sleeps: list[float] = []
+    node._sleep = sleeps.append
     try:
         res = node.on_recover(Recover.Request())
 
@@ -481,8 +555,10 @@ def test_recover_resets_errors_and_reinitializes_robot():
             'Mode(0)',
             'RobotEnable(1)',
             'SetSpeed(10)',
+            'ActGripper(1,0)',
             'ActGripper(1,1)',
         ]
+        assert sleeps == [1.0, 1.0]
     finally:
         node.destroy_node()
 

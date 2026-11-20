@@ -238,6 +238,7 @@ def test_gripper_stop_enable_and_reset_commands():
     cmd, client = _make_commander(handler=handler, gripper_index=1)
 
     cmd.enable(global_speed=15)
+    cmd.act_gripper(0)
     cmd.act_gripper()
     cmd.move_gripper(80)
     assert cmd.get_gripper_motion_done() == (0, 2)
@@ -249,12 +250,24 @@ def test_gripper_stop_enable_and_reset_commands():
         'Mode(0)',
         'RobotEnable(1)',
         'SetSpeed(15)',
+        'ActGripper(1,0)',
         'ActGripper(1,1)',
         'MoveGripper(1,80)',
         'GetGripperMotionDone()',
         'StopMotion()',
         'ResetAllError()',
     ]
+
+
+@pytest.mark.parametrize('bad_act', [-1, 2])
+def test_act_gripper_rejects_invalid_flag(bad_act):
+    """Verify act_gripper raises ValueError for flags other than 0 or 1."""
+    cmd, client = _make_commander()
+
+    with pytest.raises(ValueError):
+        cmd.act_gripper(bad_act)
+
+    assert client.commands == []
 
 
 @pytest.mark.parametrize('cmd_res', ['0,1', '0,1,2,3', '0,a,b'])
