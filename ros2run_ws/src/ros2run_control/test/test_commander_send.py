@@ -277,3 +277,30 @@ def test_get_gripper_motion_done_rejects_malformed_payload(cmd_res):
 
     with pytest.raises(FR5Error):
         cmd.get_gripper_motion_done()
+
+
+@pytest.mark.parametrize(
+    'cmd_res, expected',
+    [
+        ('0,0,0', False),
+        ('0,0,1', True),
+        ('0,0,2', True),
+    ],
+)
+def test_is_gripper_activated_returns_boolean(cmd_res, expected):
+    """Verify is_gripper_activated queries GetGripperActivateStatus and decodes it."""
+    cmd, client = _make_commander(
+        handler=lambda _c: SimpleNamespace(cmd_res=cmd_res)
+    )
+
+    assert cmd.is_gripper_activated() is expected
+    assert client.commands == ['GetGripperActivateStatus()']
+
+
+@pytest.mark.parametrize('cmd_res', ['-1', '0,1,1', '0,1'])
+def test_is_gripper_activated_raises_on_error_or_malformed_payload(cmd_res):
+    """Verify is_gripper_activated raises FR5Error on command/fault/format error."""
+    cmd, _ = _make_commander(handler=lambda _c: SimpleNamespace(cmd_res=cmd_res))
+
+    with pytest.raises(FR5Error):
+        cmd.is_gripper_activated()

@@ -7,6 +7,7 @@ import pytest
 
 from ros2run_control.arrival_waiter import (
     ArrivalWaiter,
+    WAIT_FAILED,
     WAIT_OK,
     WAIT_STOPPED,
     WAIT_TIMEOUT,
@@ -195,3 +196,67 @@ def test_wait_rejects_invalid_timeout(bad_timeout):
 
     with pytest.raises(ValueError):
         waiter.wait([100.0, 200.0, 300.0, 45.0], timeout=bad_timeout)
+
+
+def test_interference_checker_aborts_immediately_with_reason():
+    """Verify interference_checker triggers immediate WAIT_FAILED with reason."""
+    clock = FakeClock()
+    reason = {'val': None}
+
+    def getter():
+        if clock.now >= 0.15:
+            reason['val'] = 'ESTOP'
+        return _pose_msg(x=0.0, done=0)
+
+    waiter = ArrivalWaiter(
+        tol=1.0,
+        n_stable=3,
+        state_getter=getter,
+        interference_checker=lambda: reason['val'],
+        poll_interval=0.05,
+        clock=clock,
+        sleep_fn=clock.advance,
+    )
+
+    assert waiter.wait([100.0, 200.0, 300.0, 45.0], timeout=10.0) == WAIT_FAILED
+    assert waiter.last_failure_reason == 'ESTOP'
+    assert clock.now == pytest.approx(0.20)
+
+
+def test_stop_checker_takes_precedence_over_interference():
+    """Verify WAIT_STOPPED wins when stop_checker and interference are both active."""
+    clock = FakeClock()
+    waiter = ArrivalWaiter(
+        tol=1.0,
+        n_stable=3,
+        state_getter=lambda: _pose_msg(x=0.0, done=0),
+        stop_checker=lambda: True,
+        interference_checker=lambda: 'ESTOP',
+        poll_interval=0.05,
+        clock=clock,
+        sleep_fn=clock.advance,
+    )
+
+    assert waiter.wait([100.0, 200.0, 300.0, 45.0], timeout=5.0) == WAIT_STOPPED
+
+
+def test_last_failure_reason_resets_on_next_wait():
+    """Verify last_failure_reason clears when a subsequent wait succeeds."""
+    clock = FakeClock()
+    reason = {'val': 'MANUAL_MODE'}
+    waiter = ArrivalWaiter(
+        tol=1.0,
+        n_stable=1,
+        state_getter=lambda: _pose_msg(done=1),
+        interference_checker=lambda: reason['val'],
+        poll_interval=0.05,
+        clock=clock,
+        sleep_fn=clock.advance,
+    )
+
+    assert waiter.wait([100.0, 200.0, 300.0, 45.0], timeout=1.0) == WAIT_FAILED
+    assert waiter.last_failure_reason == 'MANUAL_MODE'
+
+    reason['val'] = None
+    assert waiter.wait([100.0, 200.0, 300.0, 45.0], timeout=1.0) == WAIT_OK
+    assert waiter.last_failure_reason is None
