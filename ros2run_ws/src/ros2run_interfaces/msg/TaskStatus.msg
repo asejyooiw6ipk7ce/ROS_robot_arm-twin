@@ -24,3 +24,6 @@ string reason
 uint16 placed_count
 uint16 total
 builtin_interfaces/Time stamp
+
+string[] placed_colors        # 이번 미션에서 놓은 블록의 색 (놓은 순서)
+int32[] placed_marker_ids     # 놓은 마커 id, placed_colors와 같은 순서
