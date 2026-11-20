@@ -1,11 +1,9 @@
-# ros2run_control 기본 파라미터 설정
-# 주의: z_min, xy_bounds, fixed_rx/ry, 그리퍼 위치는 실기 테이블·툴 좌표계 실측 후 조정 필요
+# ros2run_control 내부 튜닝 파라미터 설정
+# 참고: z_min, xy_bounds는 ros2run_bringup/config/safety.yaml에 정의되며
+#       단독 기동 시 ros2 launch ros2run_bringup control.launch.py 로 함께 주입한다.
+# 주의: fixed_rx/ry, 그리퍼 위치 등은 실기 테이블·툴 좌표계 실측 후 조정 필요
 /**:
   ros__parameters:
-    # MotionGuard: 안전 작업영역 경계 (base_link 기준, 단위: mm)
-    z_min: 50.0
-    xy_bounds: [-700.0, 700.0, -700.0, 700.0]  # [x_min, x_max, y_min, y_max]
-
     # MoveTo.srv: 공구가 아래를 향하는 고정 자세 (단위: deg) 및 기본 이동 설정
     fixed_rx: 180.0
     fixed_ry: 0.0

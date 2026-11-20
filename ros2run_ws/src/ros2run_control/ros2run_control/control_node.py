@@ -19,6 +19,7 @@ import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from ros2run_interfaces.srv import Gripper, MoveTo, Recover, Stop
 
 from ros2run_control.arrival_waiter import (
@@ -64,13 +65,23 @@ class ControlNode(Node):
         """Initialize ControlNode, parameters, components, and ROS interfaces."""
         super().__init__('control_node', **kwargs)
 
-        # config/control.yaml과 1:1 대응하는 파라미터 선언
-        z_min = float(self.declare_parameter('z_min', 50.0).value)
-        xy_bounds = list(
-            self.declare_parameter(
-                'xy_bounds', [-700.0, 700.0, -700.0, 700.0]
-            ).value
+        # 안전 가드(z_min, xy_bounds)는 외부(safety.yaml)에서 반드시 주입되어야 한다
+        z_min_param = self.declare_parameter('z_min', Parameter.Type.DOUBLE)
+        xy_bounds_param = self.declare_parameter(
+            'xy_bounds', Parameter.Type.DOUBLE_ARRAY
         )
+        if (
+            z_min_param.type_ == Parameter.Type.NOT_SET
+            or xy_bounds_param.type_ == Parameter.Type.NOT_SET
+        ):
+            msg = (
+                'Required safety parameters z_min and xy_bounds must be '
+                'provided (e.g. via ros2run_bringup/config/safety.yaml)'
+            )
+            self.get_logger().error(msg)
+            raise ValueError(msg)
+        z_min = float(z_min_param.value)
+        xy_bounds = list(xy_bounds_param.value)
         self._fixed_rx = float(self.declare_parameter('fixed_rx', 180.0).value)
         self._fixed_ry = float(self.declare_parameter('fixed_ry', 0.0).value)
         self._default_speed = float(
