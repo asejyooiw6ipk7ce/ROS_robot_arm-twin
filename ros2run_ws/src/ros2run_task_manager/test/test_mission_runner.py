@@ -1,4 +1,4 @@
-"""Unit tests for MissionRunner PLACE_ONE execution and result classification."""
+"""Unit tests for MissionRunner PLACE_ONE and HOME execution and classification."""
 
 import threading
 
@@ -844,3 +844,218 @@ def test_unexpected_port_exception_propagates():
     )
     with pytest.raises(RuntimeError, match='port bug'):
         runner.run_place_one('RED', 3, threading.Event(), threading.Event())
+
+
+# ---------------------------------------------------------------------------
+# HOME scenarios H1 ~ H5
+# ---------------------------------------------------------------------------
+
+
+def test_h1_home_without_last_target_skips_rise():
+    """H1: Verify HOME without last_target calls recover, home MoveJ, and OPEN."""
+    cfg = _make_config()
+    control = FakeControl()
+    perception = FakePerception()
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control, perception, cfg, on_step=steps.append, sleep=lambda _s: None
+    )
+
+    outcome = runner.run_home(threading.Event(), threading.Event())
+
+    assert outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert steps == [Step.RETURN_HOME]
+    assert runner.grip_state == GripState.OPEN
+    assert runner.last_target == cfg.home
+    assert perception.calls == []
+    assert control.calls == [
+        ('recover',),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+        ('gripper', GripperCmd.OPEN),
+    ]
+
+
+def test_h2_home_with_last_target_rises_before_home():
+    """H2: Verify HOME with last_target rises to travel_z before moving home."""
+    cfg = _make_config()
+    control = FakeControl()
+    runner = MissionRunner(
+        control, FakePerception(), cfg, sleep=lambda _s: None
+    )
+    prior_target = Pose(-300.0, -220.0, -5.0, 15.0)
+    runner.last_target = prior_target
+
+    outcome = runner.run_home(threading.Event(), threading.Event())
+
+    expected_rise = Pose(
+        prior_target.x, prior_target.y, cfg.travel_z, prior_target.rz
+    )
+    assert outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert runner.grip_state == GripState.OPEN
+    assert runner.last_target == cfg.home
+    assert control.calls == [
+        ('recover',),
+        ('move_to', expected_rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+        ('gripper', GripperCmd.OPEN),
+    ]
+
+
+def test_h3_home_recover_failure_returns_error_not_failed():
+    """H3: Verify recover failure in HOME returns ERROR without SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.queue_recover_result(MoveResult(ResultCode.FAILED, 'recover err'))
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control, FakePerception(), cfg, on_step=steps.append, sleep=lambda _s: None
+    )
+    runner.last_target = Pose(-300.0, -220.0, -5.0, 15.0)
+
+    outcome = runner.run_home(threading.Event(), threading.Event())
+
+    assert outcome == MissionOutcome(
+        Event.ERROR, Step.RETURN_HOME, REASON_RECOVER_FAILED, 'recover err'
+    )
+    assert steps == [Step.RETURN_HOME]
+    assert control.calls == [('recover',)]
+
+
+def test_h3_home_move_failure_returns_error_not_failed():
+    """H3: Verify home MoveJ failure in HOME returns ERROR without SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.set_move_result(0, MoveResult(ResultCode.TIMEOUT, 'home timeout'))
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control, FakePerception(), cfg, on_step=steps.append, sleep=lambda _s: None
+    )
+
+    outcome = runner.run_home(threading.Event(), threading.Event())
+
+    assert outcome == MissionOutcome(
+        Event.ERROR, Step.RETURN_HOME, REASON_MOVE_TIMEOUT, 'home timeout'
+    )
+    assert steps == [Step.RETURN_HOME]
+    assert control.calls == [
+        ('recover',),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
+
+
+def test_h3_home_gripper_open_failure_returns_error_not_failed():
+    """H3: Verify gripper OPEN failure in HOME returns ERROR without SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.queue_gripper_result(
+        GripperCmd.OPEN,
+        GripResult(ResultCode.FAILED, GripState.UNKNOWN, 'open fail'),
+    )
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control, FakePerception(), cfg, on_step=steps.append, sleep=lambda _s: None
+    )
+
+    outcome = runner.run_home(threading.Event(), threading.Event())
+
+    assert outcome == MissionOutcome(
+        Event.ERROR, Step.RETURN_HOME, REASON_GRIPPER_FAILED, 'open fail'
+    )
+    assert steps == [Step.RETURN_HOME]
+    assert len(control.calls) == 3
+
+
+def test_h4_home_stopped_and_interference_with_abort():
+    """H4: Verify HOME returns STOPPED on STOPPED response, stop event, or ABORT."""
+    cfg = _make_config(abort_wait_s=0.5)
+
+    # 1) move_to STOPPED 응답
+    control_stopped = FakeControl()
+    control_stopped.set_move_result(
+        0, MoveResult(ResultCode.STOPPED, 'user stop')
+    )
+    runner_stopped = MissionRunner(
+        control_stopped, FakePerception(), cfg, sleep=lambda _s: None
+    )
+    assert runner_stopped.run_home(
+        threading.Event(), threading.Event()
+    ) == MissionOutcome(Event.STOPPED, Step.RETURN_HOME, '', 'user stop')
+    assert len(control_stopped.calls) == 2
+
+    # 2) recover 직후 stop Event set -> 다음 move_to 미호출
+    control_hook = FakeControl()
+    stop_hook = threading.Event()
+    control_hook.set_recover_hook(0, stop_hook.set)
+    runner_hook = MissionRunner(
+        control_hook, FakePerception(), cfg, sleep=lambda _s: None
+    )
+    assert runner_hook.run_home(
+        stop_hook, threading.Event()
+    ) == MissionOutcome(Event.STOPPED, Step.RETURN_HOME, '', '')
+    assert control_hook.calls == [('recover',)]
+
+    # 3) 간섭 + ABORT 도착 -> STOPPED(reason=ESTOP)
+    control_estop = FakeControl()
+    control_estop.set_move_result(0, MoveResult(ResultCode.FAILED, 'ESTOP'))
+    stop_estop = threading.Event()
+    abort_estop = threading.Event()
+    control_estop.set_move_hook(0, lambda: (abort_estop.set(), stop_estop.set()))
+    runner_estop = MissionRunner(
+        control_estop, FakePerception(), cfg, sleep=lambda _s: None
+    )
+    assert runner_estop.run_home(
+        stop_estop, abort_estop
+    ) == MissionOutcome(Event.STOPPED, Step.RETURN_HOME, 'ESTOP', 'ESTOP')
+    assert len(control_estop.calls) == 2
+
+
+def test_h4_home_interference_without_abort_times_out_to_error():
+    """H4: Verify HOME interference without ABORT times out to ERROR/ABORT_TIMEOUT."""
+    cfg = _make_config(abort_wait_s=0.05)
+    control = FakeControl()
+    control.queue_recover_result(MoveResult(ResultCode.FAILED, 'MANUAL_MODE'))
+    runner = MissionRunner(
+        control, FakePerception(), cfg, sleep=lambda _s: None
+    )
+
+    outcome = runner.run_home(threading.Event(), threading.Event())
+
+    assert outcome == MissionOutcome(
+        Event.ERROR, Step.RETURN_HOME, REASON_ABORT_TIMEOUT, 'MANUAL_MODE'
+    )
+    assert control.calls == [('recover',)]
+
+
+def test_h5_home_after_stopped_place_one_reuses_last_target_for_rise():
+    """H5: Verify HOME after STOPPED PLACE_ONE reuses retained last_target to rise."""
+    cfg = _make_config()
+    control = FakeControl()
+    # 인덱스: 0=obs_place, 1=obs_pick, 2=approach, 3=grasp MoveL(STOPPED)
+    control.set_move_result(3, MoveResult(ResultCode.STOPPED, 'stopped at grasp'))
+    perception = _default_perception()
+    runner = MissionRunner(
+        control, perception, cfg, sleep=lambda _s: None
+    )
+
+    place_outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+    _, grasp = grasp_poses(_default_block(color='RED', confidence=0.9), cfg)
+    assert place_outcome == MissionOutcome(
+        Event.STOPPED, Step.GRASP, '', 'stopped at grasp'
+    )
+    assert runner.last_target == grasp
+
+    calls_before_home = len(control.calls)
+    home_outcome = runner.run_home(threading.Event(), threading.Event())
+
+    expected_rise = Pose(grasp.x, grasp.y, cfg.travel_z, grasp.rz)
+    assert home_outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert runner.grip_state == GripState.OPEN
+    assert runner.last_target == cfg.home
+    assert control.calls[calls_before_home:] == [
+        ('recover',),
+        ('move_to', expected_rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+        ('gripper', GripperCmd.OPEN),
+    ]

@@ -1,4 +1,4 @@
-"""Pure-Python mission runner for PLACE_ONE execution and failure handling."""
+"""Pure-Python mission runner for PLACE_ONE and HOME execution."""
 
 # [모듈 개요]
 # rclpy 없이 동작하는 task_manager 미션 실행기(MissionRunner)와 결과 분류 순수 함수를 정의한다.
@@ -17,6 +17,8 @@
 #   - 노드는 Stop 시 stop Event만 set, ABORT 시 abort와 stop을 둘 다 set한다.
 #   - stop 플래그는 작업 중단 지시일 뿐 하드웨어 안전 기능이 아니다.
 #   - [가정] PALLET 검출에서 같은 marker_id가 여러 개 오면 첫 번째 마커를 사용한다.
+#   - [가정] HOME 실행 시 직전 목표(last_target)가 있으면 travel_z로 먼저 MoveL 상승 후
+#     홈으로 이동한다 (아키텍처 8.4 [미결] 보수적 가정).
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -241,7 +243,7 @@ def _find_best_block(
 
 
 class MissionRunner:
-    """Execute PLACE_ONE missions using injected control and perception ports."""
+    """Execute PLACE_ONE and HOME missions using injected control and perception ports."""
 
     def __init__(
         self,
@@ -309,6 +311,33 @@ class MissionRunner:
         )
         return result
 
+    def _call_recover(self, stop: threading.Event) -> None:
+        """Send a Recover request and classify outcome."""
+        if stop.is_set():
+            raise _MissionStopped('')
+        result = self._control.recover()
+        _raise_if_not_ok(
+            classify_recover_result(result, stop_requested=stop.is_set())
+        )
+
+    def _move_above_last_target(self, stop: threading.Event) -> None:
+        """Move linearly to travel_z above last_target if one was recorded."""
+        if self.last_target is None:
+            return
+        rise = Pose(
+            x=self.last_target.x,
+            y=self.last_target.y,
+            z=self._cfg.travel_z,
+            rz=self.last_target.rz,
+        )
+        self._call_move(
+            rise,
+            MoveMode.L,
+            self._cfg.speed_l,
+            self._cfg.timeout_l_s,
+            stop,
+        )
+
     def _handle_interference(
         self,
         step: Step,
@@ -331,20 +360,7 @@ class MissionRunner:
         """Raise to travel_z if last_target exists and move to home without touching gripper."""
         self._on_step(Step.SAFE_FINISH)
         try:
-            if self.last_target is not None:
-                rise = Pose(
-                    x=self.last_target.x,
-                    y=self.last_target.y,
-                    z=self._cfg.travel_z,
-                    rz=self.last_target.rz,
-                )
-                self._call_move(
-                    rise,
-                    MoveMode.L,
-                    self._cfg.speed_l,
-                    self._cfg.timeout_l_s,
-                    stop,
-                )
+            self._move_above_last_target(stop)
             self._call_move(
                 self._cfg.home,
                 MoveMode.J,
@@ -498,6 +514,41 @@ class MissionRunner:
         except _MissionFailed as exc:
             return self._run_safe_finish(
                 current_step, exc.reason, exc.detail, stop, abort
+            )
+
+        return MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+
+    def run_home(
+        self,
+        stop: threading.Event,
+        abort: threading.Event,
+    ) -> MissionOutcome:
+        """Execute a HOME recovery and return-to-home mission."""
+        cfg = self._cfg
+        self._on_step(Step.RETURN_HOME)
+        try:
+            self._call_recover(stop)
+            # [가정] 직전 목표가 있으면 travel_z로 먼저 상승한 뒤 홈으로 이동한다 (아키텍처 8.4 [미결])
+            self._move_above_last_target(stop)
+            self._call_move(
+                cfg.home,
+                MoveMode.J,
+                cfg.speed_home,
+                cfg.timeout_home_s,
+                stop,
+            )
+            self._call_gripper(GripperCmd.OPEN, stop)
+        except _MissionStopped as exc:
+            return MissionOutcome(
+                Event.STOPPED, Step.RETURN_HOME, '', exc.detail
+            )
+        except _MissionInterference as exc:
+            return self._handle_interference(
+                Step.RETURN_HOME, exc.reason, abort
+            )
+        except _MissionFailed as exc:
+            return MissionOutcome(
+                Event.ERROR, Step.RETURN_HOME, exc.reason, exc.detail
             )
 
         return MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
