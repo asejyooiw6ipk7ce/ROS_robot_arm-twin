@@ -6,19 +6,21 @@
 #
 # 구현 범위:
 #   - [완료/커밋 1] 1. 관절 미러링: /nonrt_state_data(deg) -> /fr5/hmi/joint_states(rad)
-#   - [완료/현재 커밋] 2. 배치·상태 미러링: /fr5/perception/scene + /fr5/task/status
+#   - [완료/커밋 2] 2. 배치·상태 미러링: /fr5/perception/scene + /fr5/task/status
 #                        -> /fr5/hmi/scene, /fr5/system/status 내부 캐싱
-#   - [후속 커밋 예정] 3. Unity 명령 중계: /fr5/hmi/place(PlaceRequest) -> /fr5/system/place,
+#   - [완료/현재 커밋] 3. Unity 명령 중계: /fr5/hmi/place(PlaceRequest) -> /fr5/system/place,
 #                        /fr5/hmi/command(SystemCommand) -> /fr5/system/command
 #   - [보류] 4. 하트비트 감시 및 그리퍼 상태 미러링: 이번 브랜치 범위에서 제외
 
 import math
-from typing import Any, Optional
+import threading
+from typing import Any, Callable, Optional
 
 from builtin_interfaces.msg import Time
 from fairino_msgs.msg import RobotNonrtState
 import rclpy
-from rclpy.executors import ExternalShutdownException
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import (
     DurabilityPolicy,
@@ -26,6 +28,7 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
+from rclpy.task import Future
 from ros2run_interfaces.msg import (
     DetectedObject3D,
     DetectedPallet,
@@ -33,6 +36,7 @@ from ros2run_interfaces.msg import (
     SystemStatus,
     TaskStatus,
 )
+from ros2run_interfaces.srv import PlaceRequest, SystemCommand
 from sensor_msgs.msg import JointState
 
 ROBOT_STATE_TOPIC = '/nonrt_state_data'
@@ -42,6 +46,17 @@ TASK_STATUS_TOPIC = '/fr5/task/status'
 SYSTEM_STATUS_TOPIC = '/fr5/system/status'
 HMI_SCENE_TOPIC = '/fr5/hmi/scene'
 SCENE_PUBLISH_PERIOD_S = 1.0
+
+HMI_PLACE_SERVICE = '/fr5/hmi/place'
+HMI_COMMAND_SERVICE = '/fr5/hmi/command'
+SYSTEM_PLACE_SERVICE = '/fr5/system/place'
+SYSTEM_COMMAND_SERVICE = '/fr5/system/command'
+SERVICE_TIMEOUT_S = 3.0
+
+ERR_SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+ERR_SERVICE_TIMEOUT = 'TIMEOUT'
+ERR_SERVICE_FAILED = 'SERVICE_CALL_FAILED'
+ERR_UNSUPPORTED_COMMAND = 'UNSUPPORTED_COMMAND'
 
 LATCHED_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
@@ -139,13 +154,20 @@ class HmiBridgeNode(Node):
         self,
         *,
         scene_publish_period_s: float = SCENE_PUBLISH_PERIOD_S,
+        service_timeout_s: float = SERVICE_TIMEOUT_S,
         **kwargs: Any,
     ) -> None:
-        """Initialize HmiBridgeNode publishers, subscriptions, and scene timer."""
+        """Initialize HmiBridgeNode publishers, subscriptions, services, and clients."""
         period_s = float(scene_publish_period_s)
         if not math.isfinite(period_s) or period_s <= 0.0:
             raise ValueError(
                 f'scene_publish_period_s must be finite and > 0, got {scene_publish_period_s!r}'
+            )
+
+        timeout_s = float(service_timeout_s)
+        if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+            raise ValueError(
+                f'service_timeout_s must be finite and > 0, got {service_timeout_s!r}'
             )
 
         super().__init__('hmi_bridge_node', **kwargs)
@@ -158,6 +180,11 @@ class HmiBridgeNode(Node):
         self._scene_stamp = Time()
         self._last_scene_fingerprint: Optional[tuple[Any, ...]] = None
         self._system_status: Optional[SystemStatus] = None
+        self._service_timeout_s = timeout_s
+        self._pending_relay_cancels: set[Callable[[], None]] = set()
+        # SingleThreadedExecutor에서 async 서비스 콜백이 클라이언트 응답과 타임아웃 타이머를
+        # 기다리는 동안 다른 콜백(STOP, 관절 미러링 등)이 막히지 않도록 Reentrant 그룹을 사용한다.
+        self._relay_callback_group = ReentrantCallbackGroup()
 
         self._joint_pub = self.create_publisher(
             JointState,
@@ -196,12 +223,203 @@ class HmiBridgeNode(Node):
         )
         self._scene_timer = self.create_timer(period_s, self._on_scene_timer)
 
+        self._system_place_client = self.create_client(
+            PlaceRequest,
+            SYSTEM_PLACE_SERVICE,
+            callback_group=self._relay_callback_group,
+        )
+        self._system_command_client = self.create_client(
+            SystemCommand,
+            SYSTEM_COMMAND_SERVICE,
+            callback_group=self._relay_callback_group,
+        )
+        self._hmi_place_srv = self.create_service(
+            PlaceRequest,
+            HMI_PLACE_SERVICE,
+            self.on_unity_place,
+            callback_group=self._relay_callback_group,
+        )
+        self._hmi_command_srv = self.create_service(
+            SystemCommand,
+            HMI_COMMAND_SERVICE,
+            self.on_unity_command,
+            callback_group=self._relay_callback_group,
+        )
+
     @property
     def system_status(self) -> Optional[SystemStatus]:
         """Return a defensive copy of the latest cached SystemStatus, if any."""
         if self._system_status is None:
             return None
         return _copy_system_status(self._system_status)
+
+    def cancel_pending_relays(self) -> None:
+        """Cancel any in-flight async service relays prior to executor shutdown."""
+        for cancel_cb in list(self._pending_relay_cancels):
+            cancel_cb()
+
+    async def _call_service_with_timeout(
+        self,
+        client: Any,
+        request: Any,
+        *,
+        service_name: str,
+        timeout_s: float,
+    ) -> tuple[Optional[Any], Optional[str]]:
+        """Call an upstream ROS 2 service asynchronously with a non-blocking timeout."""
+        if not client.service_is_ready():
+            self.get_logger().warning(
+                f'Upstream service {service_name} is unavailable'
+            )
+            return (None, ERR_SERVICE_UNAVAILABLE)
+
+        try:
+            upstream_future = client.call_async(request)
+        except Exception as exc:
+            self.get_logger().warning(
+                f'Failed to invoke upstream service {service_name}: {exc}'
+            )
+            return (None, ERR_SERVICE_FAILED)
+
+        relay_future: Future = Future()
+        settle_lock = threading.Lock()
+        settled = False
+        timeout_timer = None
+
+        def _try_mark_settled() -> bool:
+            nonlocal settled
+            with settle_lock:
+                if settled:
+                    return False
+                settled = True
+                return True
+
+        def _on_timeout() -> None:
+            if not _try_mark_settled():
+                return
+            if timeout_timer is not None:
+                timeout_timer.cancel()
+            try:
+                client.remove_pending_request(upstream_future)
+            except Exception:
+                pass
+            self.get_logger().warning(
+                f'Upstream service {service_name} timed out after {timeout_s:.2f}s'
+            )
+            relay_future.set_result((None, ERR_SERVICE_TIMEOUT))
+
+        def _on_done(fut: Future) -> None:
+            if not _try_mark_settled():
+                return
+            if timeout_timer is not None:
+                timeout_timer.cancel()
+            try:
+                result = fut.result()
+            except Exception as exc:
+                self.get_logger().warning(
+                    f'Upstream service {service_name} raised error: {exc}'
+                )
+                relay_future.set_result((None, ERR_SERVICE_FAILED))
+                return
+            if result is None:
+                self.get_logger().warning(
+                    f'Upstream service {service_name} returned empty response'
+                )
+                relay_future.set_result((None, ERR_SERVICE_FAILED))
+                return
+            relay_future.set_result((result, None))
+
+        def _cancel_on_shutdown() -> None:
+            if not _try_mark_settled():
+                return
+            if timeout_timer is not None:
+                timeout_timer.cancel()
+            try:
+                client.remove_pending_request(upstream_future)
+            except Exception:
+                pass
+            relay_future.set_result((None, ERR_SERVICE_FAILED))
+
+        timeout_timer = self.create_timer(
+            timeout_s,
+            _on_timeout,
+            callback_group=self._relay_callback_group,
+        )
+        self._pending_relay_cancels.add(_cancel_on_shutdown)
+        upstream_future.add_done_callback(_on_done)
+        try:
+            return await relay_future
+        finally:
+            self._pending_relay_cancels.discard(_cancel_on_shutdown)
+            timeout_timer.cancel()
+            self.destroy_timer(timeout_timer)
+
+    async def on_unity_place(
+        self,
+        request: PlaceRequest.Request,
+        response: Optional[PlaceRequest.Response] = None,
+    ) -> PlaceRequest.Response:
+        """Relay Unity PlaceRequest to /fr5/system/place asynchronously."""
+        if response is None:
+            response = PlaceRequest.Response()
+
+        upstream_req = PlaceRequest.Request(
+            color=str(request.color),
+            marker_id=int(request.marker_id),
+        )
+        upstream_res, err = await self._call_service_with_timeout(
+            self._system_place_client,
+            upstream_req,
+            service_name=SYSTEM_PLACE_SERVICE,
+            timeout_s=self._service_timeout_s,
+        )
+        if err is not None or upstream_res is None:
+            response.accepted = False
+            response.message = err or ERR_SERVICE_FAILED
+            response.mission_id = 0
+            return response
+
+        response.accepted = bool(upstream_res.accepted)
+        response.message = str(upstream_res.message)
+        response.mission_id = int(upstream_res.mission_id)
+        return response
+
+    async def on_unity_command(
+        self,
+        request: SystemCommand.Request,
+        response: Optional[SystemCommand.Response] = None,
+    ) -> SystemCommand.Response:
+        """Relay Unity STOP command to /fr5/system/command asynchronously."""
+        if response is None:
+            response = SystemCommand.Response()
+
+        cmd = int(request.cmd)
+        if cmd != SystemCommand.Request.STOP:
+            self.get_logger().warning(
+                f'Rejecting unsupported Unity command cmd={cmd}; only STOP is allowed'
+            )
+            response.accepted = False
+            response.message = ERR_UNSUPPORTED_COMMAND
+            return response
+
+        upstream_req = SystemCommand.Request(
+            cmd=SystemCommand.Request.STOP,
+            param='',
+        )
+        upstream_res, err = await self._call_service_with_timeout(
+            self._system_command_client,
+            upstream_req,
+            service_name=SYSTEM_COMMAND_SERVICE,
+            timeout_s=self._service_timeout_s,
+        )
+        if err is not None or upstream_res is None:
+            response.accepted = False
+            response.message = err or ERR_SERVICE_FAILED
+            return response
+
+        response.accepted = bool(upstream_res.accepted)
+        response.message = str(upstream_res.message)
+        return response
 
     def on_perception_scene(self, msg: SceneState) -> None:
         """Cache latest perception blocks/pallets/stamp and publish merged SceneState."""
@@ -362,15 +580,22 @@ class HmiBridgeNode(Node):
 
 
 def main(args: Optional[list[str]] = None) -> None:
-    """Run HmiBridgeNode."""
+    """Run HmiBridgeNode on a SingleThreadedExecutor."""
     rclpy.init(args=args)
     node: Optional[HmiBridgeNode] = None
+    executor: Optional[SingleThreadedExecutor] = None
     try:
         node = HmiBridgeNode()
-        rclpy.spin(node)
+        executor = SingleThreadedExecutor()
+        executor.add_node(node)
+        executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        if node is not None:
+            node.cancel_pending_relays()
+        if executor is not None:
+            executor.shutdown(timeout_sec=1.0)
         if node is not None:
             node.destroy_node()
         if rclpy.ok():
