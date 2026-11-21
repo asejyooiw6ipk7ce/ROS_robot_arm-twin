@@ -1,4 +1,4 @@
-"""Unit and integration tests for HmiBridgeNode mirroring and caching."""
+"""Unit and integration tests for HmiBridgeNode mirroring, relay, and namespace."""
 
 import math
 import os
@@ -51,14 +51,21 @@ from ros2run_hmi_bridge.hmi_bridge_node import (
 )
 
 
+# =============================================================================
+# [공통 픽스처 및 테스트 메시지 빌더]
+# =============================================================================
+
+
 def _fr5_name(relative_name: str) -> str:
     """Resolve an internal relative topic/service name under DEFAULT_NAMESPACE."""
+    # 루트 네임스페이스의 테스트 피어/목 노드가 /fr5/... 전체 이름에 연결하도록 조합한다.
     return f'{DEFAULT_NAMESPACE}/{relative_name}'
 
 
 @pytest.fixture(scope='module', autouse=True)
 def _ros_context():
     """Initialize rclpy on an isolated localhost domain away from live FR5."""
+    # 실기 FR5 로봇과 DDS 트래픽이 섞이지 않도록 로컬 격리 도메인(99 또는 98)으로 초기화한다.
     live_domain = os.environ.get('ROS_DOMAIN_ID', '').strip()
     test_domain = 99 if live_domain != '99' else 98
     saved_env = {
@@ -107,8 +114,14 @@ def _make_nonrt_state(
     return msg
 
 
+# =============================================================================
+# [1. 관절 미러링 테스트] /nonrt_state_data(deg) -> /fr5/hmi/joint_states(rad)
+# =============================================================================
+
+
 def test_to_joint_state_converts_degrees_to_radians_and_populates_fields():
     """Verify _to_joint_state converts deg to rad and fills standard JointState fields."""
+    # 목적: deg->rad 변환, URDF 6축 이름 순서, 빈 velocity/effort 배열 채움 확인.
     node = HmiBridgeNode()
     try:
         joints_deg = (15.0, -90.0, 90.0, -45.0, 180.0, -180.0)
@@ -131,6 +144,7 @@ def test_to_joint_state_converts_degrees_to_radians_and_populates_fields():
 @pytest.mark.parametrize('bad_value', [math.nan, math.inf, -math.inf])
 def test_to_joint_state_rejects_non_finite_values(bad_value):
     """Verify _to_joint_state raises ValueError on NaN or infinite joint angles."""
+    # 목적: NaN/Inf 관절값이 변환 단계에서 차단되는지 확인.
     node = HmiBridgeNode()
     try:
         nrt = _make_nonrt_state((0.0, bad_value, 90.0, 0.0, 0.0, 0.0))
@@ -152,6 +166,7 @@ def test_on_robot_state_publishes_during_estop_error_and_manual_mode(
     emg, robot_mode, alarm, main_error_code
 ):
     """Verify joint mirroring continues regardless of E_STOP, manual mode, or error."""
+    # 목적: 비상정지·수동모드·알람 상태에서도 디지털 트윈 관절 추적은 중단되지 않아야 함.
     node = HmiBridgeNode()
     published: list[JointState] = []
     node._joint_pub = type(
@@ -182,6 +197,7 @@ def test_on_robot_state_publishes_during_estop_error_and_manual_mode(
 
 def test_on_robot_state_ignores_reconnect_flag_and_recovers():
     """Verify disconnect packets (reconnect_flag!=0) are dropped and recovery resumes."""
+    # 목적: 드라이버 연결 끊김 더미 프레임(0 초기화)을 무시하고 재연결 시 발행을 재개하는지 확인.
     node = HmiBridgeNode()
     published: list[JointState] = []
     node._joint_pub = type(
@@ -211,6 +227,7 @@ def test_on_robot_state_ignores_reconnect_flag_and_recovers():
 
 def test_on_robot_state_skips_non_finite_sample_without_raising():
     """Verify invalid non-finite samples do not publish or crash the callback."""
+    # 목적: 비정상 센서 프레임 수신 시 콜백이 예외로 죽지 않고 조용히 폐기하는지 확인.
     node = HmiBridgeNode()
     published: list[JointState] = []
     node._joint_pub = type(
@@ -227,6 +244,7 @@ def test_on_robot_state_skips_non_finite_sample_without_raising():
 
 def test_ros_pubsub_mirrors_nonrt_state_to_hmi_joint_states():
     """Verify end-to-end ROS 2 pub/sub mirroring and disconnect suppression."""
+    # 목적: 실제 DDS pub/sub 경로로 /nonrt_state_data -> /fr5/hmi/joint_states 미러링 검증.
     hmi_node = HmiBridgeNode()
     peer_node = Node('test_hmi_bridge_peer')
     received: list[JointState] = []
@@ -288,6 +306,11 @@ def test_ros_pubsub_mirrors_nonrt_state_to_hmi_joint_states():
         spin_thread.join(timeout=2.0)
         peer_node.destroy_node()
         hmi_node.destroy_node()
+
+
+# =============================================================================
+# [2. 배치·시스템 상태 미러링 테스트] perception/task 병합, 1 Hz 발행, system/status 캐싱
+# =============================================================================
 
 
 def _make_block(
@@ -397,6 +420,8 @@ def _make_system_status(
 
 def test_scene_merge_combines_perception_and_task_status_and_preserves_ownership():
     """Verify perception and task updates merge without overwriting the other's fields."""
+    # 목적: perception(blocks/pallets/stamp)과 task(mission_id/placed_*)가
+    # 서로의 소유 필드를 덮어쓰지 않고 병합되는지 확인.
     node = HmiBridgeNode(scene_publish_period_s=60.0)
     published: list[SceneState] = []
     node._scene_pub = type(
@@ -480,6 +505,7 @@ def test_scene_merge_combines_perception_and_task_status_and_preserves_ownership
 
 def test_scene_publishes_immediately_only_when_merged_inputs_change():
     """Verify duplicate perception/task updates do not trigger extra immediate publishes."""
+    # 목적: 동일 입력 반복 시 즉시 재발행을 억제하고 병합 필드 변경 시에만 즉시 발행함을 검증.
     node = HmiBridgeNode(scene_publish_period_s=60.0)
     published: list[SceneState] = []
     node._scene_pub = type(
@@ -533,7 +559,7 @@ def test_scene_publishes_immediately_only_when_merged_inputs_change():
         node.on_task_status(
             _make_task_status(
                 mission_id=2,
-                step=TaskStatus.STEP_DONE if hasattr(TaskStatus, 'STEP_DONE') else 7,
+                step=TaskStatus.STEP_VERIFY,
                 placed_colors=['GREEN', 'RED'],
                 placed_marker_ids=[4, 1],
                 sec=102,
@@ -546,6 +572,7 @@ def test_scene_publishes_immediately_only_when_merged_inputs_change():
 
 def test_scene_validation_rejects_mismatched_placed_arrays_and_non_finite_values():
     """Verify invalid TaskStatus/SceneState payloads are dropped and inputs are copied."""
+    # 목적: NaN/Inf 좌표, placed 배열 길이 불일치, 사후 외부 수정으로부터 캐시를 보호.
     node = HmiBridgeNode(scene_publish_period_s=60.0)
     published: list[SceneState] = []
     node._scene_pub = type(
@@ -596,6 +623,7 @@ def test_scene_validation_rejects_mismatched_placed_arrays_and_non_finite_values
 
 def test_on_system_status_caches_latest_status_without_relay_publisher():
     """Verify on_system_status caches defensive copies without creating a relay topic."""
+    # 목적: system_status 내부 캐싱 및 방어적 복사, 별도 중계 토픽 미생성 확인.
     node = HmiBridgeNode(scene_publish_period_s=60.0)
     try:
         assert node.system_status is None
@@ -630,6 +658,7 @@ def test_on_system_status_caches_latest_status_without_relay_publisher():
 
 def test_ros_pubsub_merges_scene_and_caches_system_status():
     """Verify ROS 2 pub/sub merges perception/task inputs and caches SystemStatus."""
+    # 목적: 실제 DDS 상에서 Unity VOLATILE 구독자 수신 및 SystemStatus 캐시 갱신 검증.
     hmi_node = HmiBridgeNode(scene_publish_period_s=60.0)
     peer_node = Node('test_hmi_scene_peer')
     received: list[SceneState] = []
@@ -761,6 +790,7 @@ def test_ros_pubsub_merges_scene_and_caches_system_status():
 
 def test_ros_scene_publishes_periodically_at_1hz():
     """Verify /fr5/hmi/scene publishes periodically at 1 Hz even without new inputs."""
+    # 목적: 입력 변화가 없어도 기본 1.0 s 주기 타이머가 /fr5/hmi/scene을 계속 재발행하는지 확인.
     hmi_node = HmiBridgeNode()
     peer_node = Node('test_hmi_periodic_peer')
     received: list[SceneState] = []
@@ -833,6 +863,9 @@ def test_ros_scene_publishes_periodically_at_1hz():
 
 def test_ros_hmi_scene_transient_local_delivers_to_late_subscriber():
     """Verify TRANSIENT_LOCAL QoS delivers latest /fr5/hmi/scene to a late subscriber."""
+    # 목적: 초기 발행이 끝난 뒤 뒤늦게 붙은 구독자가 추가 입력이나 주기 타이머 없이도
+    # DDS TRANSIENT_LOCAL(depth=1) 래치로 직전 SceneState를 즉시 받는지 검증한다.
+    # 주기 타이머가 시험 중 끼어들지 않도록 scene_publish_period_s=60.0으로 설정한다.
     hmi_node = HmiBridgeNode(scene_publish_period_s=60.0)
     peer_node = Node('test_hmi_latched_source')
     initial_received: list[SceneState] = []
@@ -910,7 +943,7 @@ def test_ros_hmi_scene_transient_local_delivers_to_late_subscriber():
                 timeout=3.0,
             )
 
-        # 초기 발행 이후 늦게 붙은 구독자도 추가 입력/타이머 없이 마지막 SceneState를 수신해야 한다.
+        # 초기 발행 이후 별도 실행기에서 늦게 구독 노드를 올려 실제 DDS 래치 재전송을 검증한다.
         late_received: list[SceneState] = []
         late_event = threading.Event()
         late_node = Node('test_hmi_late_subscriber')
@@ -954,8 +987,14 @@ def test_ros_hmi_scene_transient_local_delivers_to_late_subscriber():
         hmi_node.destroy_node()
 
 
+# =============================================================================
+# [3. Unity 명령 중계 테스트] /fr5/hmi/place, /fr5/hmi/command(STOP) 비동기 중계
+# =============================================================================
+
+
 def _run_coro_sync(coro):
     """Run a coroutine that completes without suspending and return its result."""
+    # 서비스 미가용/명령 거부처럼 즉시 반환되는 코루틴 경로를 실행기 없이 단위 검증하는 헬퍼.
     try:
         yielded = coro.send(None)
     except StopIteration as stop:
@@ -967,12 +1006,14 @@ def _run_coro_sync(coro):
 @pytest.mark.parametrize('bad_timeout', [0.0, -1.0, math.nan, math.inf])
 def test_service_timeout_validation_rejects_invalid_values(bad_timeout):
     """Verify HmiBridgeNode rejects non-finite or non-positive service_timeout_s."""
+    # 목적: 잘못된 타임아웃 설정(0/음수/NaN/Inf)을 노드 초기화 시점에 차단.
     with pytest.raises(ValueError):
         HmiBridgeNode(service_timeout_s=bad_timeout)
 
 
 def test_on_unity_place_returns_service_unavailable_when_upstream_missing():
     """Verify on_unity_place returns SERVICE_UNAVAILABLE without blocking."""
+    # 목적: /fr5/system/place 미가용 시 대기 없이 거부 사유를 돌려주는지 확인.
     node = HmiBridgeNode(scene_publish_period_s=60.0)
     try:
         res = _run_coro_sync(
@@ -1000,6 +1041,7 @@ def test_on_unity_place_returns_service_unavailable_when_upstream_missing():
 )
 def test_on_unity_command_rejects_non_stop_commands(unsupported_cmd):
     """Verify on_unity_command rejects any cmd other than STOP."""
+    # 목적: Unity 경로에서 STOP 외 명령(START/HOME/RESET/MANUAL 등)을 차단.
     node = HmiBridgeNode(scene_publish_period_s=60.0)
     try:
         res = _run_coro_sync(
@@ -1016,6 +1058,7 @@ def test_on_unity_command_rejects_non_stop_commands(unsupported_cmd):
 
 def test_on_unity_command_stop_returns_service_unavailable_when_upstream_missing():
     """Verify on_unity_command(STOP) returns SERVICE_UNAVAILABLE if server is absent."""
+    # 목적: /fr5/system/command 미가용 시 STOP 중계가 SERVICE_UNAVAILABLE을 반환하는지 확인.
     node = HmiBridgeNode(scene_publish_period_s=60.0)
     try:
         res = _run_coro_sync(
@@ -1032,6 +1075,7 @@ def test_on_unity_command_stop_returns_service_unavailable_when_upstream_missing
 
 def test_ros_unity_place_relays_accept_and_reject_responses():
     """Verify /fr5/hmi/place relays accepted and rejected /fr5/system/place replies."""
+    # 목적: 수락(mission_id 포함)과 거부(BUSY 등) 응답이 Unity 클라이언트에 그대로 전달됨을 확인.
     hmi_node = HmiBridgeNode(scene_publish_period_s=60.0)
     peer_node = Node('test_hmi_place_peer')
     captured_requests: list[tuple[str, int]] = []
@@ -1110,6 +1154,12 @@ def test_ros_unity_place_relays_accept_and_reject_responses():
 
 def test_ros_unity_place_default_3s_timeout_does_not_block_executor_or_stop():
     """Verify 3 s timeout on /fr5/hmi/place keeps SingleThreadedExecutor responsive."""
+    # 목적: HmiBridgeNode가 단독 SingleThreadedExecutor로 동작하는 상태에서
+    # /fr5/system/place가 3 s 무응답(hang)이어도 관절 미러링·STOP 중계·3 s 타임아웃이
+    # 서로 막히지 않고 정상 동작하는지 통합 검증한다.
+    # - mock/peer 노드를 별도 실행기로 분리해 mock 서버의 async hang과 HmiBridge 실행기를 격리한다.
+    # - hang_entered/hang_exited로 종료 시 hung 목 코루틴이 완료된 뒤 shutdown()을 호출해
+    #   rclpy _WorkTracker 무한 대기를 방지한다.
     assert SERVICE_TIMEOUT_S == 3.0
     hmi_node = HmiBridgeNode(scene_publish_period_s=60.0)
     mock_node = Node('test_mock_system_servers')
@@ -1251,6 +1301,8 @@ def test_ros_unity_place_default_3s_timeout_does_not_block_executor_or_stop():
 
 def test_ros_unity_command_stop_relays_rejection_and_handles_timeout():
     """Verify /fr5/hmi/command(STOP) relays rejections and returns TIMEOUT on hang."""
+    # 목적: STOP 요청의 상위 거부 사유 전달 및 행(hang) 시 0.3 s 타임아웃 처리를 검증한다.
+    # hung 목 콜백 종료 동기화(hang_entered/hang_exited)로 _WorkTracker 데드락을 방지한다.
     hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=0.3)
     mock_node = Node('test_mock_cmd_server')
     peer_node = Node('test_unity_cmd_client')
@@ -1345,12 +1397,18 @@ def test_ros_unity_command_stop_relays_rejection_and_handles_timeout():
         hmi_node.destroy_node()
 
 
+# =============================================================================
+# [4. 전역 네임스페이스(/fr5) 해석 테스트] 기본 /fr5, 오버라이드, __ns 리매핑 검증
+# =============================================================================
+
+
 def _wait_node_services(
     node: Node,
     expected_names: set[str],
     timeout_s: float = 2.0,
 ) -> dict[str, list[str]]:
     """Poll ROS graph discovery until all expected services appear on node."""
+    # 노드 생성 직후 DDS 그래프에 서비스 엔드포인트가 등록될 때까지 폴링한다.
     deadline = time.monotonic() + timeout_s
     services: dict[str, list[str]] = {}
     while time.monotonic() < deadline:
@@ -1374,8 +1432,40 @@ def _wait_node_services(
     )
 
 
+def _wait_node_clients(
+    node: Node,
+    expected_names: set[str],
+    timeout_s: float = 2.0,
+) -> dict[str, list[str]]:
+    """Poll ROS graph discovery until all expected service clients appear on node."""
+    # 상위 시스템 서비스 클라이언트(/fr5/system/*) 역시 네임스페이스 하위로 해석되는지 확인한다.
+    deadline = time.monotonic() + timeout_s
+    clients: dict[str, list[str]] = {}
+    while time.monotonic() < deadline:
+        try:
+            clients = dict(
+                node.get_client_names_and_types_by_node(
+                    node.get_name(),
+                    node.get_namespace(),
+                )
+            )
+            if expected_names.issubset(clients.keys()):
+                return clients
+        except Exception:
+            pass
+        time.sleep(0.02)
+    return dict(
+        node.get_client_names_and_types_by_node(
+            node.get_name(),
+            node.get_namespace(),
+        )
+    )
+
+
 def test_default_namespace_resolves_internal_interfaces_under_fr5_and_keeps_driver_topic_global():
     """Verify default namespace /fr5 prefixes internal topics/services but not driver topic."""
+    # 목적: 기본 실행 시 내부 토픽·서비스·클라이언트는 전부 /fr5 아래에 묶이고
+    # 외부 드라이버 토픽(/nonrt_state_data)만 루트에 유지됨을 검증한다.
     node = HmiBridgeNode(scene_publish_period_s=60.0)
     try:
         assert node.get_namespace() == '/fr5'
@@ -1393,12 +1483,21 @@ def test_default_namespace_resolves_internal_interfaces_under_fr5_and_keeps_driv
         )
         assert '/fr5/hmi/place' in services
         assert '/fr5/hmi/command' in services
+
+        clients = _wait_node_clients(
+            node,
+            {'/fr5/system/place', '/fr5/system/command'},
+        )
+        assert '/fr5/system/place' in clients
+        assert '/fr5/system/command' in clients
     finally:
         node.destroy_node()
 
 
 def test_custom_namespace_override_and_ros_args_remap_preserve_external_driver_topic():
     """Verify namespace override and __ns remap move internal names without duplicating /fr5."""
+    # 목적: 커스텀 네임스페이스(/fr5_alt) 오버라이드와 __ns:=/fr5 리매핑 시에도
+    # /fr5/fr5 중첩 없이 내부 인터페이스만 이동하고 /nonrt_state_data는 전역 유지됨을 검증한다.
     node_custom = HmiBridgeNode(namespace='/fr5_alt', scene_publish_period_s=60.0)
     node_remap = None
     try:
@@ -1416,6 +1515,13 @@ def test_custom_namespace_override_and_ros_args_remap_preserve_external_driver_t
         )
         assert '/fr5_alt/hmi/place' in services
         assert '/fr5_alt/hmi/command' in services
+
+        clients = _wait_node_clients(
+            node_custom,
+            {'/fr5_alt/system/place', '/fr5_alt/system/command'},
+        )
+        assert '/fr5_alt/system/place' in clients
+        assert '/fr5_alt/system/command' in clients
 
         node_remap = HmiBridgeNode(
             cli_args=['--ros-args', '-r', '__ns:=/fr5'],

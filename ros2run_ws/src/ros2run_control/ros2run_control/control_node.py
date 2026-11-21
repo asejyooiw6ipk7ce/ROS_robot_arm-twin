@@ -46,11 +46,13 @@ from ros2run_control.interference import (
 )
 from ros2run_control.motion_guard import MotionGuard
 
+# 기본 네임스페이스: 내부 제어 서비스에만 적용되며 외부 드라이버 통신에는 붙지 않는다.
 DEFAULT_NAMESPACE = '/fr5'
 # 외부 Fairino 드라이버 토픽·서비스는 전역 루트에 고정되므로 절대 경로를 유지한다.
 CMD_SERVICE = '/fairino_remote_command_service'
 STATE_TOPIC = '/nonrt_state_data'
 
+# TaskManager가 호출하는 내부 제어 서비스(상대 경로 -> /fr5/control/*).
 MOVE_TO_SRV = 'control/move_to'
 GRIPPER_SRV = 'control/gripper'
 STOP_SRV = 'control/stop'
@@ -78,6 +80,7 @@ class ControlNode(Node):
 
     def __init__(self, *, auto_init: bool = True, **kwargs: Any) -> None:
         """Initialize ControlNode, parameters, components, and ROS interfaces."""
+        # 단독 실행(ros2 run) 시에도 /fr5/control/* 규격을 따르도록 기본 네임스페이스를 지정한다.
         kwargs.setdefault('namespace', DEFAULT_NAMESPACE)
         super().__init__('control_node', **kwargs)
 

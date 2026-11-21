@@ -10,7 +10,7 @@
 #                        -> hmi/scene, system/status 내부 캐싱
 #   - [완료/커밋 3] 3. Unity 명령 중계: hmi/place(PlaceRequest) -> system/place,
 #                        hmi/command(SystemCommand) -> system/command
-#   - [완료/현재 커밋] 4. 전역 네임스페이스(/fr5) 지정 및 내부 상대 경로 통일
+#   - [완료/커밋 4] 4. 전역 네임스페이스(/fr5) 지정 및 내부 상대 경로 통일
 #   - [보류] 5. 하트비트 감시 및 그리퍼 상태 미러링: 이번 브랜치 범위에서 제외
 
 import math
@@ -40,9 +40,12 @@ from ros2run_interfaces.msg import (
 from ros2run_interfaces.srv import PlaceRequest, SystemCommand
 from sensor_msgs.msg import JointState
 
+# 전역 기본 네임스페이스: 내부 인터페이스에만 적용되고 /nonrt_state_data에는 붙지 않는다.
 DEFAULT_NAMESPACE = '/fr5'
 # 외부 Fairino 드라이버 토픽은 전역 루트에 고정 발행되므로 절대 경로를 유지한다.
 ROBOT_STATE_TOPIC = '/nonrt_state_data'
+
+# 내부 토픽(상대 경로): 실행 시 노드 네임스페이스 아래 /fr5/... 로 자동 해석된다.
 JOINT_STATES_TOPIC = 'hmi/joint_states'
 PERCEPTION_SCENE_TOPIC = 'perception/scene'
 TASK_STATUS_TOPIC = 'task/status'
@@ -50,23 +53,27 @@ SYSTEM_STATUS_TOPIC = 'system/status'
 HMI_SCENE_TOPIC = 'hmi/scene'
 SCENE_PUBLISH_PERIOD_S = 1.0
 
+# 내부 서비스(상대 경로): Unity <-> system_manager 명령 중계 경로.
 HMI_PLACE_SERVICE = 'hmi/place'
 HMI_COMMAND_SERVICE = 'hmi/command'
 SYSTEM_PLACE_SERVICE = 'system/place'
 SYSTEM_COMMAND_SERVICE = 'system/command'
 SERVICE_TIMEOUT_S = 3.0
 
+# 서비스 중계 실패 시 Unity에 반환하는 표준 오류 사유 문자열.
 ERR_SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
 ERR_SERVICE_TIMEOUT = 'TIMEOUT'
 ERR_SERVICE_FAILED = 'SERVICE_CALL_FAILED'
 ERR_UNSUPPORTED_COMMAND = 'UNSUPPORTED_COMMAND'
 
+# 지연 합류 구독자(Unity/ROS-TCP-Endpoint 등)도 직전 상태를 즉시 받도록 래치 QoS 적용.
 LATCHED_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
     reliability=ReliabilityPolicy.RELIABLE,
     durability=DurabilityPolicy.TRANSIENT_LOCAL,
 )
+# perception 발행자가 VOLATILE/TRANSIENT_LOCAL 어느 쪽이든 모두 호환되도록 VOLATILE 구독.
 PERCEPTION_SCENE_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=10,
@@ -88,6 +95,7 @@ _JOINT_POS_ATTRS: tuple[str, ...] = (
 
 def _copy_time(stamp: Time) -> Time:
     """Return a defensive copy of a builtin_interfaces/Time message."""
+    # uint32 범위를 미리 검증해 잘못된 스탬프가 내부 캐시로 유입되는 것을 막는다.
     sec = int(stamp.sec)
     nanosec = int(stamp.nanosec)
     if nanosec < 0 or nanosec >= 4294967296:
@@ -97,6 +105,7 @@ def _copy_time(stamp: Time) -> Time:
 
 def _copy_block(block: DetectedObject3D) -> DetectedObject3D:
     """Return a validated defensive copy of a DetectedObject3D message."""
+    # NaN/Inf가 포함되면 Unity 렌더 깨짐 및 NaN!=NaN 비교로 중복 재발행이 발생하므로 차단.
     x = float(block.x)
     y = float(block.y)
     z = float(block.z)
@@ -119,6 +128,7 @@ def _copy_block(block: DetectedObject3D) -> DetectedObject3D:
 
 def _copy_pallet(pallet: DetectedPallet) -> DetectedPallet:
     """Return a validated defensive copy of a DetectedPallet message."""
+    # 방어적 복사 + 비유한 좌표 차단(송신 측 사후 변경 및 NaN 비교 오동작 방지).
     x = float(pallet.x)
     y = float(pallet.y)
     z = float(pallet.z)
@@ -140,6 +150,7 @@ def _copy_pallet(pallet: DetectedPallet) -> DetectedPallet:
 
 def _copy_system_status(msg: SystemStatus) -> SystemStatus:
     """Return a defensive copy of a SystemStatus message."""
+    # 외부 호출자의 사후 수정이 내부 캐시를 오염시키지 않도록 새 메시지 인스턴스로 복사한다.
     return SystemStatus(
         state=int(msg.state),
         error_code=str(msg.error_code),
@@ -152,6 +163,14 @@ def _copy_system_status(msg: SystemStatus) -> SystemStatus:
 
 class HmiBridgeNode(Node):
     """Bridge FR5 robot state and task interfaces for the Unity digital twin."""
+
+    # [모듈 개요 및 동시성 모델]
+    # 1. 관절 미러링: /nonrt_state_data(deg) -> /fr5/hmi/joint_states(rad)
+    # 2. 씬 병합/발행: /fr5/perception/scene + /fr5/task/status -> /fr5/hmi/scene (변경 즉시 + 1 Hz)
+    # 3. 시스템 상태 캐싱: /fr5/system/status 내부 보관 (Unity는 직접 구독하므로 중계 생략)
+    # 4. Unity 명령 중계: /fr5/hmi/place -> /fr5/system/place, /fr5/hmi/command -> /fr5/system/command
+    # - 실행기 모델: SingleThreadedExecutor에서 async 서비스 콜백이 클라이언트 응답이나 타임아웃을
+    #   await하는 동안에도 STOP 중계, 관절 미러링, 타이머가 멈추지 않도록 Reentrant 그룹을 사용한다.
 
     def __init__(
         self,
@@ -173,6 +192,7 @@ class HmiBridgeNode(Node):
                 f'service_timeout_s must be finite and > 0, got {service_timeout_s!r}'
             )
 
+        # 단독 실행(ros2 run)에서도 내부 토픽·서비스가 /fr5 아래에 묶이도록 기본 네임스페이스 지정.
         kwargs.setdefault('namespace', DEFAULT_NAMESPACE)
         super().__init__('hmi_bridge_node', **kwargs)
         self._link_lost_logged = False
@@ -185,9 +205,9 @@ class HmiBridgeNode(Node):
         self._last_scene_fingerprint: Optional[tuple[Any, ...]] = None
         self._system_status: Optional[SystemStatus] = None
         self._service_timeout_s = timeout_s
+        # 종료 시 대기 중인 async 서비스 중계 코루틴을 깨워 executor.shutdown() 블로킹을 막는다.
+        self._relay_cancels_lock = threading.Lock()
         self._pending_relay_cancels: set[Callable[[], None]] = set()
-        # SingleThreadedExecutor에서 async 서비스 콜백이 클라이언트 응답과 타임아웃 타이머를
-        # 기다리는 동안 다른 콜백(STOP, 관절 미러링 등)이 막히지 않도록 Reentrant 그룹을 사용한다.
         self._relay_callback_group = ReentrantCallbackGroup()
 
         self._joint_pub = self.create_publisher(
@@ -266,7 +286,10 @@ class HmiBridgeNode(Node):
 
     def cancel_pending_relays(self) -> None:
         """Cancel any in-flight async service relays prior to executor shutdown."""
-        for cancel_cb in list(self._pending_relay_cancels):
+        # 메인/종료 스레드와 실행기 스레드가 동시에 set을 순회·수정하지 않도록 스냅샷 후 호출.
+        with self._relay_cancels_lock:
+            callbacks = list(self._pending_relay_cancels)
+        for cancel_cb in callbacks:
             cancel_cb()
 
     async def _call_service_with_timeout(
@@ -278,6 +301,7 @@ class HmiBridgeNode(Node):
         timeout_s: float,
     ) -> tuple[Optional[Any], Optional[str]]:
         """Call an upstream ROS 2 service asynchronously with a non-blocking timeout."""
+        # 상위 서비스 서버가 내려가 있으면 대기하지 않고 즉시 SERVICE_UNAVAILABLE을 반환한다.
         if not client.service_is_ready():
             self.get_logger().warning(
                 f'Upstream service {service_name} is unavailable'
@@ -292,6 +316,9 @@ class HmiBridgeNode(Node):
             )
             return (None, ERR_SERVICE_FAILED)
 
+        # SingleThreadedExecutor는 콜백 내부에서 Future/Event를 동기 블로킹 대기할 수 없다.
+        # 대신 relay_future를 await해 제어권을 실행기에 반환하고, 완료(_on_done)·타임아웃(_on_timeout)·
+        # 종료(_cancel_on_shutdown) 세 경로 중 먼저 도착한 하나만 _try_mark_settled()로 확정한다.
         relay_future: Future = Future()
         settle_lock = threading.Lock()
         settled = False
@@ -310,6 +337,7 @@ class HmiBridgeNode(Node):
                 return
             if timeout_timer is not None:
                 timeout_timer.cancel()
+            # 타임아웃된 시퀀스 번호가 Client._pending_requests에 누수되지 않도록 제거한다.
             try:
                 client.remove_pending_request(upstream_future)
             except Exception:
@@ -356,12 +384,15 @@ class HmiBridgeNode(Node):
             _on_timeout,
             callback_group=self._relay_callback_group,
         )
-        self._pending_relay_cancels.add(_cancel_on_shutdown)
+        with self._relay_cancels_lock:
+            self._pending_relay_cancels.add(_cancel_on_shutdown)
         upstream_future.add_done_callback(_on_done)
         try:
             return await relay_future
         finally:
-            self._pending_relay_cancels.discard(_cancel_on_shutdown)
+            # 타이머 콜백 자체가 아닌 코루틴 복귀 후 finally에서 destroy_timer를 호출해야 안전하다.
+            with self._relay_cancels_lock:
+                self._pending_relay_cancels.discard(_cancel_on_shutdown)
             timeout_timer.cancel()
             self.destroy_timer(timeout_timer)
 
@@ -374,6 +405,8 @@ class HmiBridgeNode(Node):
         if response is None:
             response = PlaceRequest.Response()
 
+        # 색상/마커 존재 여부와 로봇 상태 가드는 state_manager·task_manager가 판정하므로
+        # 브리지 노드는 요청 필드를 그대로 전달하고 수락/거부 사유와 mission_id를 투명하게 중계한다.
         upstream_req = PlaceRequest.Request(
             color=str(request.color),
             marker_id=int(request.marker_id),
@@ -404,6 +437,7 @@ class HmiBridgeNode(Node):
         if response is None:
             response = SystemCommand.Response()
 
+        # 안전 정책상 Unity는 비상/소프트 정지(STOP)만 요청할 수 있고 START/HOME 등은 거부한다.
         cmd = int(request.cmd)
         if cmd != SystemCommand.Request.STOP:
             self.get_logger().warning(
@@ -413,6 +447,7 @@ class HmiBridgeNode(Node):
             response.message = ERR_UNSUPPORTED_COMMAND
             return response
 
+        # STOP은 추가 파라미터를 쓰지 않으므로 param을 빈 문자열로 정규화해 전달한다.
         upstream_req = SystemCommand.Request(
             cmd=SystemCommand.Request.STOP,
             param='',
@@ -434,6 +469,8 @@ class HmiBridgeNode(Node):
 
     def on_perception_scene(self, msg: SceneState) -> None:
         """Cache latest perception blocks/pallets/stamp and publish merged SceneState."""
+        # perception/scene은 blocks·pallets·stamp의 최신 스냅샷만 소유한다.
+        # 같은 메시지 타입의 mission_id·placed_* 필드는 task_status 전용이므로 의도적으로 무시한다.
         try:
             blocks = [_copy_block(block) for block in msg.blocks]
             pallets = [_copy_pallet(pallet) for pallet in msg.pallets]
@@ -451,6 +488,8 @@ class HmiBridgeNode(Node):
 
     def on_task_status(self, msg: TaskStatus) -> None:
         """Cache task mission_id/placed arrays and publish merged SceneState."""
+        # task/status는 mission_id·placed_colors·placed_marker_ids만 소유한다.
+        # perception이 채운 blocks·pallets·stamp는 덮어쓰지 않고 병합 상태만 갱신한다.
         try:
             if isinstance(msg.placed_colors, (str, bytes)):
                 raise TypeError('TaskStatus.placed_colors must be a sequence of strings')
@@ -478,6 +517,8 @@ class HmiBridgeNode(Node):
 
     def on_system_status(self, msg: SystemStatus) -> None:
         """Cache latest SystemStatus internally without relaying to Unity."""
+        # Unity는 /fr5/system/status를 직접 구독하므로 별도 /fr5/hmi/system_status는 발행하지 않는다.
+        # 1 Hz 재발행으로 로그가 도배되지 않도록 state 또는 error_code가 바뀔 때만 기록한다.
         try:
             copied = _copy_system_status(msg)
         except (AttributeError, TypeError, ValueError) as exc:
@@ -501,10 +542,14 @@ class HmiBridgeNode(Node):
 
     def _on_scene_timer(self) -> None:
         """Publish the latest merged SceneState at the periodic 1 Hz cadence."""
+        # 1 Hz 주기 발행은 _last_scene_fingerprint를 갱신하지 않아,
+        # 첫 입력 수신 전 타이머가 먼저 돌더라도 이후 첫 실제 입력 시 즉시 발행을 보장한다.
         self._publish_scene()
 
     def _scene_fingerprint(self) -> tuple[Any, ...]:
         """Build a comparable snapshot key for change-based SceneState publishing."""
+        # TaskStatus의 step·stamp 등 씬에 포함되지 않는 필드가 1 Hz마다 바뀌어도
+        # 병합 대상(mission_id, blocks, pallets, placed_*, scene_stamp)이 같으면 즉시 재발행을 막는다.
         return (
             self._mission_id,
             tuple(
@@ -605,6 +650,8 @@ def main(args: Optional[list[str]] = None) -> None:
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        # async 서비스 콜백이 await 중이면 shutdown()이 _WorkTracker 대기로 멈출 수 있으므로
+        # 진행 중인 중계 Future/타이머를 먼저 취소하고 유한 타임아웃으로 실행기를 종료한다.
         if node is not None:
             node.cancel_pending_relays()
         if executor is not None:

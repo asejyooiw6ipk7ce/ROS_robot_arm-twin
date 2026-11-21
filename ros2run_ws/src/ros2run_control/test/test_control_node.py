@@ -33,6 +33,7 @@ from ros2run_control.interference import (
 
 def _fr5_name(relative_name: str) -> str:
     """Resolve an internal relative service name under DEFAULT_NAMESPACE."""
+    # 루트 네임스페이스의 테스트 호출 노드가 /fr5/control/* 전체 이름에 접근하도록 조합한다.
     return f'{DEFAULT_NAMESPACE}/{relative_name}'
 
 
@@ -1401,6 +1402,7 @@ def _wait_node_services(
     timeout_s: float = 2.0,
 ) -> dict[str, list[str]]:
     """Poll ROS graph discovery until expected service names appear on node."""
+    # 노드 생성 직후 DDS 그래프 캐시에 서비스가 반영될 때까지 짧게 폴링한다.
     deadline = time.monotonic() + timeout_s
     services: dict[str, list[str]] = {}
     while time.monotonic() < deadline:
@@ -1430,6 +1432,7 @@ def _wait_node_clients(
     timeout_s: float = 2.0,
 ) -> dict[str, list[str]]:
     """Poll ROS graph discovery until expected service client names appear on node."""
+    # 외부 드라이버 클라이언트가 노드 네임스페이스와 무관하게 루트에 남는지 확인하기 위해 조회.
     deadline = time.monotonic() + timeout_s
     clients: dict[str, list[str]] = {}
     while time.monotonic() < deadline:
@@ -1455,6 +1458,7 @@ def _wait_node_clients(
 
 def test_default_namespace_resolves_control_services_under_fr5():
     """Verify default namespace /fr5 exposes /fr5/control/* and keeps FR5 driver global."""
+    # 목적: 기본 실행 시 4개 제어 서비스는 /fr5/control/* 로, 드라이버 통신은 루트로 유지 확인.
     node = ControlNode(
         auto_init=False,
         parameter_overrides=list(_TEST_GUARD_OVERRIDES),
@@ -1481,6 +1485,8 @@ def test_default_namespace_resolves_control_services_under_fr5():
 
 def test_custom_namespace_override_and_ros_args_remap_preserve_external_driver_interfaces():
     """Verify namespace override and __ns remap move /control/* without driver names."""
+    # 목적: 커스텀 네임스페이스(/fr5_alt) 및 __ns:=/fr5 리매핑 시에도
+    # 내부 서비스만 네임스페이스를 따르고 외부 드라이버 토픽·서비스는 전역으로 유지됨을 검증.
     node_custom = ControlNode(
         auto_init=False,
         namespace='/fr5_alt',
@@ -1505,6 +1511,7 @@ def test_custom_namespace_override_and_ros_args_remap_preserve_external_driver_i
         clients = _wait_node_clients(node_custom, {'/fairino_remote_command_service'})
         assert '/fairino_remote_command_service' in clients
 
+        # launch/CLI에서 __ns:=/fr5가 중복 전달되어도 /fr5/fr5로 중첩되지 않는지 확인.
         node_remap = ControlNode(
             auto_init=False,
             cli_args=['--ros-args', '-r', '__ns:=/fr5'],
