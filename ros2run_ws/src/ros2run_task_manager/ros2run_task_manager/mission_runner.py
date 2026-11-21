@@ -1,0 +1,570 @@
+"""Pure-Python mission runner for PLACE_ONE and HOME execution."""
+
+# [모듈 개요]
+# rclpy 없이 동작하는 task_manager 미션 실행기(MissionRunner)와 결과 분류 순수 함수를 정의한다.
+#
+# [control·perception 덕 타이핑 계약]
+# 별도의 Protocol/ABC 파일 없이 아래 4개 메서드 시그니처를 계약으로 사용한다.
+# (테스트에서는 test/fakes.py, ROS 노드 브랜치에서는 service_clients.py가 구현한다.)
+#   - control.move_to(pose: Pose, mode: MoveMode, speed: float, timeout_s: float) -> MoveResult
+#   - control.gripper(cmd: GripperCmd) -> GripResult
+#   - control.recover() -> MoveResult
+#   - perception.detect(scene: Scene) -> DetectResult
+#   호출 실패·타임아웃은 예외 대신 결과 객체(FAILED/TIMEOUT 또는 DetectResult(success=False))로
+#   반환해야 하며, 포트가 예외를 던지면 잡지 않고 그대로 전파한다.
+#
+# [계약·가정]
+#   - 노드는 Stop 시 stop Event만 set, ABORT 시 abort와 stop을 둘 다 set한다.
+#   - stop 플래그는 작업 중단 지시일 뿐 하드웨어 안전 기능이 아니다.
+#   - [가정] PALLET 검출에서 같은 marker_id가 여러 개 오면 첫 번째 마커를 사용한다.
+#   - [가정] HOME 실행 시 직전 목표(last_target)가 있으면 travel_z로 먼저 MoveL 상승 후
+#     홈으로 이동한다 (아키텍처 8.4 [미결] 보수적 가정).
+#   - SAFE_FINISH·HOME 상승은 last_target.z < travel_z일 때만 수행한다(하강 MoveL 금지).
+#   - MoveTo 응답이 OK이면 목표를, REJECTED이면 직전 값을 유지하고, STOPPED·TIMEOUT·FAILED는
+#     min(목표.z, 직전.z)로 기록한다(직전 값 없으면 목표 그대로).
+#   - 끝나지 않은 이동은 출발점과 목표 사이 어딘가에 있으므로 더 낮은 높이로 본다.
+#     수평 이동은 안전 높이에서만 하고 오르내림은 수직이라는 이동 규칙을 전제로 한다.
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import IntEnum
+import threading
+import time
+from typing import Any, Optional
+
+from ros2run_task_manager.pick_place_poses import grasp_poses, place_poses
+from ros2run_task_manager.task_config import TaskConfig
+from ros2run_task_manager.task_constants import (
+    Event,
+    GripperCmd,
+    GripState,
+    INTERFERENCE_REASONS,
+    MoveMode,
+    REASON_ABORT_TIMEOUT,
+    REASON_DETECT_FAILED,
+    REASON_GRIP_EMPTY,
+    REASON_GRIPPER_FAILED,
+    REASON_MOVE_FAILED,
+    REASON_MOVE_REJECTED,
+    REASON_MOVE_TIMEOUT,
+    REASON_RECOVER_FAILED,
+    REASON_SAFE_FINISH_FAILED,
+    REASON_UNKNOWN_COLOR,
+    REASON_UNKNOWN_MARKER,
+    ResultCode,
+    Scene,
+    Step,
+)
+from ros2run_task_manager.task_types import (
+    Block,
+    DetectResult,
+    GripResult,
+    Marker,
+    MissionOutcome,
+    MoveResult,
+    Pose,
+)
+
+
+class CallStatus(IntEnum):
+    """Normalized outcome category for a port call."""
+
+    OK = 0
+    STOPPED = 1
+    INTERFERENCE = 2
+    FAILED = 3
+
+
+@dataclass(frozen=True)
+class CallClassification:
+    """Classified port call outcome with optional reason and detail."""
+
+    status: CallStatus
+    reason: str = ''
+    detail: str = ''
+
+
+class _MissionStopped(Exception):
+    """Internal control-flow signal when mission is stopped by user or control."""
+
+    def __init__(self, detail: str = '') -> None:
+        """Initialize stopped signal with optional detail text."""
+        super().__init__(detail)
+        self.detail = detail
+
+
+class _MissionInterference(Exception):
+    """Internal control-flow signal when external control interference is reported."""
+
+    def __init__(self, reason: str) -> None:
+        """Initialize interference signal with standardized reason."""
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _MissionFailed(Exception):
+    """Internal control-flow signal for non-interference mission failure."""
+
+    def __init__(self, reason: str, detail: str = '') -> None:
+        """Initialize failure signal with standardized reason and detail."""
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail
+
+
+def classify_move_result(
+    result: MoveResult,
+    *,
+    stop_requested: bool = False,
+) -> CallClassification:
+    """Classify a MoveTo service result and post-call stop state."""
+    if result.code == ResultCode.STOPPED:
+        return CallClassification(CallStatus.STOPPED, '', result.message)
+    # ABORT 시 stop과 abort가 함께 set되므로 간섭(ESTOP 등)을 stop_requested보다 먼저 판정한다
+    if result.code == ResultCode.FAILED and result.message in INTERFERENCE_REASONS:
+        return CallClassification(
+            CallStatus.INTERFERENCE, result.message, result.message
+        )
+    if result.code == ResultCode.OK:
+        if stop_requested:
+            return CallClassification(CallStatus.STOPPED, '', result.message)
+        return CallClassification(CallStatus.OK)
+    if result.code == ResultCode.REJECTED:
+        return CallClassification(
+            CallStatus.FAILED, REASON_MOVE_REJECTED, result.message
+        )
+    if result.code == ResultCode.TIMEOUT:
+        return CallClassification(
+            CallStatus.FAILED, REASON_MOVE_TIMEOUT, result.message
+        )
+    return CallClassification(
+        CallStatus.FAILED, REASON_MOVE_FAILED, result.message
+    )
+
+
+def classify_gripper_result(
+    cmd: GripperCmd,
+    result: GripResult,
+    *,
+    stop_requested: bool = False,
+) -> CallClassification:
+    """Classify a Gripper service result and post-call stop state."""
+    if result.code == ResultCode.STOPPED:
+        return CallClassification(CallStatus.STOPPED, '', result.message)
+    if result.code == ResultCode.FAILED and result.message in INTERFERENCE_REASONS:
+        return CallClassification(
+            CallStatus.INTERFERENCE, result.message, result.message
+        )
+    if result.code != ResultCode.OK:
+        return CallClassification(
+            CallStatus.FAILED, REASON_GRIPPER_FAILED, result.message
+        )
+    if cmd == GripperCmd.CLOSE and result.grip_state != GripState.HOLDING:
+        return CallClassification(
+            CallStatus.FAILED, REASON_GRIP_EMPTY, result.message
+        )
+    if stop_requested:
+        return CallClassification(CallStatus.STOPPED, '', result.message)
+    return CallClassification(CallStatus.OK)
+
+
+def classify_recover_result(
+    result: MoveResult,
+    *,
+    stop_requested: bool = False,
+) -> CallClassification:
+    """Classify a Recover service result and post-call stop state."""
+    if result.code == ResultCode.STOPPED:
+        return CallClassification(CallStatus.STOPPED, '', result.message)
+    if result.code == ResultCode.FAILED and result.message in INTERFERENCE_REASONS:
+        return CallClassification(
+            CallStatus.INTERFERENCE, result.message, result.message
+        )
+    if result.code == ResultCode.OK:
+        if stop_requested:
+            return CallClassification(CallStatus.STOPPED, '', result.message)
+        return CallClassification(CallStatus.OK)
+    return CallClassification(
+        CallStatus.FAILED, REASON_RECOVER_FAILED, result.message
+    )
+
+
+def classify_detect_result(
+    result: DetectResult,
+    *,
+    stop_requested: bool = False,
+) -> CallClassification:
+    """Classify a Detect service result and post-call stop state."""
+    if not result.success:
+        return CallClassification(
+            CallStatus.FAILED, REASON_DETECT_FAILED, result.message
+        )
+    if stop_requested:
+        return CallClassification(CallStatus.STOPPED, '', result.message)
+    return CallClassification(CallStatus.OK)
+
+
+def _noop_step(_step: Step) -> None:
+    """Ignore step updates when no callback is provided."""
+
+
+def _noop_placed(_color: str, _marker_id: int) -> None:
+    """Ignore placement notifications when no callback is provided."""
+
+
+def _raise_if_not_ok(classification: CallClassification) -> None:
+    """Translate non-OK call classification into internal control-flow exception."""
+    if classification.status == CallStatus.OK:
+        return
+    if classification.status == CallStatus.STOPPED:
+        raise _MissionStopped(classification.detail)
+    if classification.status == CallStatus.INTERFERENCE:
+        raise _MissionInterference(classification.reason)
+    raise _MissionFailed(classification.reason, classification.detail)
+
+
+def _find_marker(pallets: tuple[Marker, ...], marker_id: int) -> Marker:
+    """Select the first detected marker matching marker_id or raise _MissionFailed."""
+    # [가정] 같은 marker_id가 여러 개 들어오면 첫 번째 항목을 사용한다
+    for marker in pallets:
+        if marker.marker_id == marker_id:
+            return marker
+    raise _MissionFailed(REASON_UNKNOWN_MARKER, f'marker_id={marker_id}')
+
+
+def _find_best_block(
+    blocks: tuple[Block, ...],
+    color: str,
+    min_confidence: float,
+) -> Block:
+    """Select the highest-confidence block matching color and threshold."""
+    candidates = [
+        block for block in blocks
+        if block.color == color and block.confidence >= min_confidence
+    ]
+    if not candidates:
+        raise _MissionFailed(REASON_UNKNOWN_COLOR, f'color={color}')
+    return max(candidates, key=lambda block: block.confidence)
+
+
+class MissionRunner:
+    """Execute PLACE_ONE and HOME missions using injected control and perception ports."""
+
+    def __init__(
+        self,
+        control: Any,
+        perception: Any,
+        cfg: TaskConfig,
+        *,
+        on_step: Callable[[Step], None] = _noop_step,
+        on_placed: Callable[[str, int], None] = _noop_placed,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Initialize MissionRunner with ports, config, and callbacks."""
+        self._control = control
+        self._perception = perception
+        self._cfg = cfg
+        self._on_step = on_step
+        self._on_placed = on_placed
+        self._sleep = sleep
+        self.grip_state: GripState = GripState.UNKNOWN
+        self.last_target: Optional[Pose] = None
+
+    def _call_move(
+        self,
+        pose: Pose,
+        mode: MoveMode,
+        speed: float,
+        timeout_s: float,
+        stop: threading.Event,
+    ) -> None:
+        """Send a MoveTo request and update last_target based on outcome."""
+        if stop.is_set():
+            raise _MissionStopped('')
+        result = self._control.move_to(pose, mode, speed, timeout_s)
+        if result.code == ResultCode.OK:
+            self.last_target = pose
+        elif result.code != ResultCode.REJECTED:
+            if self.last_target is None:
+                self.last_target = pose
+            else:
+                self.last_target = Pose(
+                    x=pose.x,
+                    y=pose.y,
+                    z=min(pose.z, self.last_target.z),
+                    rz=pose.rz,
+                )
+        _raise_if_not_ok(
+            classify_move_result(result, stop_requested=stop.is_set())
+        )
+
+    def _call_gripper(
+        self,
+        cmd: GripperCmd,
+        stop: threading.Event,
+    ) -> GripResult:
+        """Send a Gripper request, update grip_state, and classify outcome."""
+        if stop.is_set():
+            raise _MissionStopped('')
+        result = self._control.gripper(cmd)
+        self.grip_state = result.grip_state
+        _raise_if_not_ok(
+            classify_gripper_result(cmd, result, stop_requested=stop.is_set())
+        )
+        return result
+
+    def _call_detect(
+        self,
+        scene: Scene,
+        stop: threading.Event,
+    ) -> DetectResult:
+        """Send a Detect request and classify outcome."""
+        if stop.is_set():
+            raise _MissionStopped('')
+        result = self._perception.detect(scene)
+        _raise_if_not_ok(
+            classify_detect_result(result, stop_requested=stop.is_set())
+        )
+        return result
+
+    def _call_recover(self, stop: threading.Event) -> None:
+        """Send a Recover request and classify outcome."""
+        if stop.is_set():
+            raise _MissionStopped('')
+        result = self._control.recover()
+        _raise_if_not_ok(
+            classify_recover_result(result, stop_requested=stop.is_set())
+        )
+
+    def _move_above_last_target(self, stop: threading.Event) -> None:
+        """Move linearly to travel_z above last_target only when below travel_z."""
+        if self.last_target is None or self.last_target.z >= self._cfg.travel_z:
+            return
+        rise = Pose(
+            x=self.last_target.x,
+            y=self.last_target.y,
+            z=self._cfg.travel_z,
+            rz=self.last_target.rz,
+        )
+        self._call_move(
+            rise,
+            MoveMode.L,
+            self._cfg.speed_l,
+            self._cfg.timeout_l_s,
+            stop,
+        )
+
+    def _handle_interference(
+        self,
+        step: Step,
+        reason: str,
+        abort: threading.Event,
+    ) -> MissionOutcome:
+        """Wait up to abort_wait_s for ABORT confirmation after interference failure."""
+        if abort.wait(self._cfg.abort_wait_s):
+            return MissionOutcome(Event.STOPPED, step, reason, reason)
+        return MissionOutcome(Event.ERROR, step, REASON_ABORT_TIMEOUT, reason)
+
+    def _run_safe_finish(
+        self,
+        failed_step: Step,
+        failed_reason: str,
+        failed_detail: str,
+        stop: threading.Event,
+        abort: threading.Event,
+    ) -> MissionOutcome:
+        """Raise to travel_z if last_target exists and move to home without touching gripper."""
+        self._on_step(Step.SAFE_FINISH)
+        try:
+            self._move_above_last_target(stop)
+            self._call_move(
+                self._cfg.home,
+                MoveMode.J,
+                self._cfg.speed_home,
+                self._cfg.timeout_home_s,
+                stop,
+            )
+        except _MissionStopped as exc:
+            return MissionOutcome(
+                Event.STOPPED, Step.SAFE_FINISH, '', exc.detail
+            )
+        except _MissionInterference as exc:
+            return self._handle_interference(
+                Step.SAFE_FINISH, exc.reason, abort
+            )
+        except _MissionFailed as exc:
+            return MissionOutcome(
+                Event.ERROR,
+                Step.SAFE_FINISH,
+                REASON_SAFE_FINISH_FAILED,
+                exc.detail or exc.reason,
+            )
+        return MissionOutcome(
+            Event.FAILED, failed_step, failed_reason, failed_detail
+        )
+
+    def run_place_one(
+        self,
+        color: str,
+        marker_id: int,
+        stop: threading.Event,
+        abort: threading.Event,
+    ) -> MissionOutcome:
+        """Execute a single PLACE_ONE pick-and-place mission."""
+        cfg = self._cfg
+        current_step = Step.NONE
+
+        def set_step(step: Step) -> None:
+            nonlocal current_step
+            current_step = step
+            self._on_step(step)
+
+        try:
+            set_step(Step.OBSERVE)
+            self._call_move(
+                cfg.observe_place,
+                MoveMode.J,
+                cfg.speed_j,
+                cfg.timeout_j_s,
+                stop,
+            )
+
+            set_step(Step.DETECT)
+            pallet_res = self._call_detect(Scene.PALLET, stop)
+            marker = _find_marker(pallet_res.pallets, marker_id)
+
+            set_step(Step.OBSERVE)
+            self._call_move(
+                cfg.observe_pick,
+                MoveMode.J,
+                cfg.speed_j,
+                cfg.timeout_j_s,
+                stop,
+            )
+
+            set_step(Step.DETECT)
+            pick_res = self._call_detect(Scene.PICK, stop)
+            block = _find_best_block(
+                pick_res.blocks, color, cfg.min_confidence
+            )
+            # 검출 결과를 여기서 래칭해 이후 단계에서는 재검출 없이 동일 목표를 사용한다
+            pick_above, grasp = grasp_poses(block, cfg)
+            place_above, release = place_poses(marker, cfg)
+
+            set_step(Step.APPROACH)
+            self._call_move(
+                pick_above,
+                MoveMode.J,
+                cfg.speed_j,
+                cfg.timeout_j_s,
+                stop,
+            )
+
+            set_step(Step.GRASP)
+            self._call_gripper(GripperCmd.OPEN, stop)
+            self._sleep(cfg.open_settle_s)
+            self._call_move(
+                grasp,
+                MoveMode.L,
+                cfg.speed_l,
+                cfg.timeout_l_s,
+                stop,
+            )
+            self._call_gripper(GripperCmd.CLOSE, stop)
+
+            set_step(Step.RETREAT)
+            self._call_move(
+                pick_above,
+                MoveMode.L,
+                cfg.speed_l,
+                cfg.timeout_l_s,
+                stop,
+            )
+
+            set_step(Step.PLACE)
+            self._call_move(
+                place_above,
+                MoveMode.J,
+                cfg.speed_j,
+                cfg.timeout_j_s,
+                stop,
+            )
+            self._call_move(
+                release,
+                MoveMode.L,
+                cfg.speed_l,
+                cfg.timeout_l_s,
+                stop,
+            )
+            self._call_gripper(GripperCmd.OPEN, stop)
+            self._sleep(cfg.open_settle_s)
+            self._call_move(
+                place_above,
+                MoveMode.L,
+                cfg.speed_l,
+                cfg.timeout_l_s,
+                stop,
+            )
+
+            set_step(Step.VERIFY)
+            if self.grip_state != GripState.OPEN:
+                raise _MissionFailed(
+                    REASON_GRIPPER_FAILED,
+                    f'grip_state={self.grip_state.name}',
+                )
+
+            self._on_placed(color, marker_id)
+
+            set_step(Step.RETURN_HOME)
+            self._call_move(
+                cfg.home,
+                MoveMode.J,
+                cfg.speed_home,
+                cfg.timeout_home_s,
+                stop,
+            )
+        except _MissionStopped as exc:
+            return MissionOutcome(Event.STOPPED, current_step, '', exc.detail)
+        except _MissionInterference as exc:
+            return self._handle_interference(current_step, exc.reason, abort)
+        except _MissionFailed as exc:
+            return self._run_safe_finish(
+                current_step, exc.reason, exc.detail, stop, abort
+            )
+
+        return MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+
+    def run_home(
+        self,
+        stop: threading.Event,
+        abort: threading.Event,
+    ) -> MissionOutcome:
+        """Execute a HOME recovery and return-to-home mission."""
+        cfg = self._cfg
+        self._on_step(Step.RETURN_HOME)
+        try:
+            self._call_recover(stop)
+            # [가정] 직전 목표가 있으면 travel_z로 먼저 상승한 뒤 홈으로 이동한다 (아키텍처 8.4 [미결])
+            self._move_above_last_target(stop)
+            self._call_move(
+                cfg.home,
+                MoveMode.J,
+                cfg.speed_home,
+                cfg.timeout_home_s,
+                stop,
+            )
+            self._call_gripper(GripperCmd.OPEN, stop)
+        except _MissionStopped as exc:
+            return MissionOutcome(
+                Event.STOPPED, Step.RETURN_HOME, '', exc.detail
+            )
+        except _MissionInterference as exc:
+            return self._handle_interference(
+                Step.RETURN_HOME, exc.reason, abort
+            )
+        except _MissionFailed as exc:
+            return MissionOutcome(
+                Event.ERROR, Step.RETURN_HOME, exc.reason, exc.detail
+            )
+
+        return MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
