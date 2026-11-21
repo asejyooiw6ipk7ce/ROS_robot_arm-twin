@@ -398,7 +398,7 @@ def test_r1_place_one_success_exact_sequence_and_callbacks():
 
 
 def test_r2_unknown_marker_skips_pick_and_runs_safe_finish():
-    """R2: Verify missing marker skips PICK and gripper and runs SAFE_FINISH."""
+    """R2: Verify missing marker skips PICK, gripper, and rise MoveL in SAFE_FINISH."""
     cfg = _make_config()
     control = FakeControl()
     perception = FakePerception(
@@ -429,15 +429,8 @@ def test_r2_unknown_marker_skips_pick_and_runs_safe_finish():
     assert perception.calls == [Scene.PALLET]
     assert not any(call[0] == 'gripper' for call in control.calls)
     assert steps == [Step.OBSERVE, Step.DETECT, Step.SAFE_FINISH]
-    rise = Pose(
-        cfg.observe_place.x,
-        cfg.observe_place.y,
-        cfg.travel_z,
-        cfg.observe_place.rz,
-    )
     assert control.calls == [
         ('move_to', cfg.observe_place, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
-        ('move_to', rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
         ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
     ]
 
@@ -577,13 +570,13 @@ def test_r6_approach_move_failures_map_to_expected_reasons(
     )
 
 
-@pytest.mark.parametrize('fail_move_idx', [3, 4])
+@pytest.mark.parametrize('fail_move_idx', [4, 5])
 def test_r7_safe_finish_move_failure_returns_error(fail_move_idx):
-    """R7: Verify SAFE_FINISH MoveL or MoveJ failure returns ERROR/SAFE_FINISH_FAILED."""
+    """R7: Verify SAFE_FINISH rise MoveL or home MoveJ failure returns ERROR."""
     cfg = _make_config()
     control = FakeControl()
-    # 인덱스: 0=observe_place, 1=observe_pick, 2=approach(실패), 3=SF rise, 4=SF home
-    control.set_move_result(2, MoveResult(ResultCode.FAILED, 'approach err'))
+    # 인덱스: 0=obs_place, 1=obs_pick, 2=approach, 3=grasp(실패, z<travel_z), 4=SF rise, 5=SF home
+    control.set_move_result(3, MoveResult(ResultCode.FAILED, 'grasp err'))
     control.set_move_result(fail_move_idx, MoveResult(ResultCode.TIMEOUT, 'sf fail'))
     perception = _default_perception()
     runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
@@ -592,9 +585,21 @@ def test_r7_safe_finish_move_failure_returns_error(fail_move_idx):
         'RED', 3, threading.Event(), threading.Event()
     )
 
+    _, grasp = grasp_poses(_default_block(color='RED', confidence=0.9), cfg)
+    expected_rise = Pose(grasp.x, grasp.y, cfg.travel_z, grasp.rz)
+
     assert outcome == MissionOutcome(
         Event.ERROR, Step.SAFE_FINISH, REASON_SAFE_FINISH_FAILED, 'sf fail'
     )
+    if fail_move_idx == 4:
+        assert control.calls[5:] == [
+            ('move_to', expected_rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ]
+    else:
+        assert control.calls[5:] == [
+            ('move_to', expected_rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+            ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+        ]
 
 
 def test_r8_move_stopped_response_stops_immediately_without_safe_finish():
@@ -701,7 +706,7 @@ def test_r11_interference_without_abort_times_out_to_error():
 
 
 def test_r12_return_home_failure_keeps_on_placed_and_runs_safe_finish():
-    """R12: Verify RETURN_HOME failure after placement preserves on_placed and runs SAFE_FINISH."""
+    """R12: Verify RETURN_HOME failure keeps on_placed and skips rise in SAFE_FINISH."""
     cfg = _make_config()
     control = FakeControl()
     # 인덱스 8 = RETURN_HOME MoveJ
@@ -722,30 +727,22 @@ def test_r12_return_home_failure_keeps_on_placed_and_runs_safe_finish():
         'RED', 3, threading.Event(), threading.Event()
     )
 
+    place_above, _ = place_poses(_default_marker(marker_id=3), cfg)
+
     assert outcome == MissionOutcome(
         Event.FAILED, Step.RETURN_HOME, REASON_MOVE_FAILED, 'home blocked'
     )
     assert placed == [('RED', 3)]
     assert steps[-2:] == [Step.RETURN_HOME, Step.SAFE_FINISH]
-    rise = Pose(cfg.home.x, cfg.home.y, cfg.travel_z, cfg.home.rz)
-    assert control.calls[-2] == (
-        'move_to',
-        rise,
-        MoveMode.L,
-        cfg.speed_l,
-        cfg.timeout_l_s,
-    )
-    assert control.calls[-1] == (
-        'move_to',
-        cfg.home,
-        MoveMode.J,
-        cfg.speed_home,
-        cfg.timeout_home_s,
-    )
+    assert control.calls[-3:] == [
+        ('move_to', place_above, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
 
 
 def test_r13_safe_finish_while_holding_does_not_touch_gripper():
-    """R13: Verify SAFE_FINISH after HOLDING leaves gripper closed and preserves HOLDING."""
+    """R13: Verify SAFE_FINISH after HOLDING rises and homes without touching gripper."""
     cfg = _make_config()
     control = FakeControl()
     # 인덱스: 0=obs_place, 1=obs_pick, 2=approach, 3=grasp MoveL, 4=retreat MoveL(실패)
@@ -757,13 +754,20 @@ def test_r13_safe_finish_while_holding_does_not_touch_gripper():
         'RED', 3, threading.Event(), threading.Event()
     )
 
+    block = _default_block(color='RED', confidence=0.9)
+    pick_above, _ = grasp_poses(block, cfg)
+    expected_rise = Pose(block.x, block.y, cfg.travel_z, pick_above.rz)
+
     assert outcome == MissionOutcome(
         Event.FAILED, Step.RETREAT, REASON_MOVE_TIMEOUT, 'retreat stall'
     )
     assert runner.grip_state == GripState.HOLDING
-    # RETREAT 실패(index 4) 이후 SAFE_FINISH에서는 move_to만 2회 호출하고 gripper 호출은 없어야 한다
-    after_failure_calls = control.calls[7:]
-    assert [c[0] for c in after_failure_calls] == ['move_to', 'move_to']
+    # RETREAT 실패 후 SAFE_FINISH는 상승 MoveL -> home MoveJ만 호출하고 그리퍼는 건드리지 않는다
+    assert not any(c[0] == 'gripper' for c in control.calls[7:])
+    assert control.calls[7:] == [
+        ('move_to', expected_rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
 
 
 def test_verify_fails_when_open_leaves_non_open_grip_state():
@@ -799,6 +803,14 @@ def test_verify_fails_when_open_leaves_non_open_grip_state():
 def test_safe_finish_interrupted_by_stop_and_interference():
     """Verify SAFE_FINISH handles STOPPED and ESTOP+ABORT at Step.SAFE_FINISH."""
     cfg = _make_config()
+    pick_above, _ = grasp_poses(_default_block(color='RED', confidence=0.9), cfg)
+    expected_calls = [
+        ('move_to', cfg.observe_place, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', cfg.observe_pick, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', pick_above, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
+
     control = FakeControl()
     control.set_move_result(2, MoveResult(ResultCode.FAILED, 'approach err'))
     control.set_move_result(3, MoveResult(ResultCode.STOPPED, 'user stop'))
@@ -812,13 +824,14 @@ def test_safe_finish_interrupted_by_stop_and_interference():
     assert stopped_outcome == MissionOutcome(
         Event.STOPPED, Step.SAFE_FINISH, '', 'user stop'
     )
+    assert control.calls == expected_calls
 
     control2 = FakeControl()
     control2.set_move_result(2, MoveResult(ResultCode.FAILED, 'approach err'))
-    control2.set_move_result(4, MoveResult(ResultCode.FAILED, 'ESTOP'))
+    control2.set_move_result(3, MoveResult(ResultCode.FAILED, 'ESTOP'))
     stop2 = threading.Event()
     abort2 = threading.Event()
-    control2.set_move_hook(4, lambda: (abort2.set(), stop2.set()))
+    control2.set_move_hook(3, lambda: (abort2.set(), stop2.set()))
     runner2 = MissionRunner(
         control2, _default_perception(), cfg, sleep=lambda _s: None
     )
@@ -827,6 +840,7 @@ def test_safe_finish_interrupted_by_stop_and_interference():
     assert interfered_outcome == MissionOutcome(
         Event.STOPPED, Step.SAFE_FINISH, 'ESTOP', 'ESTOP'
     )
+    assert control2.calls == expected_calls
 
 
 def test_unexpected_port_exception_propagates():
@@ -1056,6 +1070,247 @@ def test_h5_home_after_stopped_place_one_reuses_last_target_for_rise():
     assert control.calls[calls_before_home:] == [
         ('recover',),
         ('move_to', expected_rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+        ('gripper', GripperCmd.OPEN),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Rise condition and REJECTED last_target scenarios R14 ~ R16, H6 ~ H7
+# ---------------------------------------------------------------------------
+
+
+def test_r14_unknown_marker_above_travel_z_skips_safe_finish_rise():
+    """R14: Verify UNKNOWN_MARKER above travel_z skips rise MoveL in SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    perception = FakePerception(
+        pallet=DetectResult(
+            success=True, pallets=(_default_marker(marker_id=1),)
+        ),
+        pick=DetectResult(success=True, blocks=(_default_block(),)),
+    )
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=steps.append,
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.DETECT, REASON_UNKNOWN_MARKER, 'marker_id=3'
+    )
+    assert steps == [Step.OBSERVE, Step.DETECT, Step.SAFE_FINISH]
+    assert control.calls == [
+        ('move_to', cfg.observe_place, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
+
+
+def test_r15_place_above_rejected_keeps_pick_above_and_skips_safe_finish_rise():
+    """R15: Verify REJECTED place_above preserves pick_above and skips rise MoveL."""
+    cfg = _make_config()
+    control = FakeControl()
+    # 인덱스: 0=obs_place, 1=obs_pick, 2=pick_above, 3=grasp, 4=retreat, 5=place_above
+    control.set_move_result(5, MoveResult(ResultCode.REJECTED, 'slot rejected'))
+    perception = _default_perception()
+    recorded_last_target: list[Pose] = []
+
+    def on_step(step: Step) -> None:
+        if step == Step.SAFE_FINISH and runner.last_target is not None:
+            recorded_last_target.append(runner.last_target)
+
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=on_step,
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    pick_above, _ = grasp_poses(_default_block(color='RED', confidence=0.9), cfg)
+    place_above, _ = place_poses(_default_marker(marker_id=3), cfg)
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.PLACE, REASON_MOVE_REJECTED, 'slot rejected'
+    )
+    assert recorded_last_target == [pick_above]
+    assert runner.last_target == cfg.home
+    assert control.calls[-2:] == [
+        ('move_to', place_above, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
+
+
+def test_r16_grasp_move_rejected_keeps_pick_above_and_skips_safe_finish_rise():
+    """R16: Verify REJECTED grasp MoveL preserves pick_above and skips rise MoveL."""
+    cfg = _make_config()
+    control = FakeControl()
+    # 인덱스: 0=obs_place, 1=obs_pick, 2=pick_above, 3=grasp
+    control.set_move_result(3, MoveResult(ResultCode.REJECTED, 'grasp rejected'))
+    perception = _default_perception()
+    recorded_last_target: list[Pose] = []
+
+    def on_step(step: Step) -> None:
+        if step == Step.SAFE_FINISH and runner.last_target is not None:
+            recorded_last_target.append(runner.last_target)
+
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=on_step,
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    pick_above, grasp = grasp_poses(
+        _default_block(color='RED', confidence=0.9), cfg
+    )
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.GRASP, REASON_MOVE_REJECTED, 'grasp rejected'
+    )
+    assert recorded_last_target == [pick_above]
+    assert runner.last_target == cfg.home
+    assert control.calls[-2:] == [
+        ('move_to', grasp, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
+
+
+def test_h6_home_immediately_after_place_one_done_skips_rise():
+    """H6: Verify HOME immediately after PLACE_ONE DONE skips rise MoveL."""
+    cfg = _make_config()
+    control = FakeControl()
+    runner = MissionRunner(
+        control, _default_perception(), cfg, sleep=lambda _s: None
+    )
+
+    place_outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+    assert place_outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert runner.last_target == cfg.home
+
+    calls_before_home = len(control.calls)
+    home_outcome = runner.run_home(threading.Event(), threading.Event())
+
+    assert home_outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert runner.grip_state == GripState.OPEN
+    assert control.calls[calls_before_home:] == [
+        ('recover',),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+        ('gripper', GripperCmd.OPEN),
+    ]
+
+
+def test_h7_home_below_travel_z_rises_once_to_travel_z():
+    """H7: Verify HOME with last_target.z < travel_z performs one rise MoveL."""
+    cfg = _make_config()
+    control = FakeControl()
+    runner = MissionRunner(
+        control, FakePerception(), cfg, sleep=lambda _s: None
+    )
+    runner.last_target = Pose(-300.0, -220.0, -5.0, 15.0)
+
+    outcome = runner.run_home(threading.Event(), threading.Event())
+
+    expected_rise = Pose(-300.0, -220.0, cfg.travel_z, 15.0)
+    assert outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert runner.grip_state == GripState.OPEN
+    assert control.calls == [
+        ('recover',),
+        ('move_to', expected_rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+        ('gripper', GripperCmd.OPEN),
+    ]
+
+
+def test_r17_retreat_timeout_records_grasp_z_and_rises_in_safe_finish():
+    """R17: Verify RETREAT timeout records grasp z and rises once in SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    # 인덱스: 0=obs_place, 1=obs_pick, 2=approach, 3=grasp MoveL, 4=retreat MoveL(TIMEOUT)
+    control.set_move_result(4, MoveResult(ResultCode.TIMEOUT, 'retreat timeout'))
+    recorded_last_target: list[Pose] = []
+
+    def on_step(step: Step) -> None:
+        if step == Step.SAFE_FINISH and runner.last_target is not None:
+            recorded_last_target.append(runner.last_target)
+
+    runner = MissionRunner(
+        control,
+        _default_perception(),
+        cfg,
+        on_step=on_step,
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    pick_above, grasp = grasp_poses(
+        _default_block(color='RED', confidence=0.9), cfg
+    )
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.RETREAT, REASON_MOVE_TIMEOUT, 'retreat timeout'
+    )
+    assert recorded_last_target == [
+        Pose(pick_above.x, pick_above.y, grasp.z, pick_above.rz)
+    ]
+    assert control.calls[7:] == [
+        ('move_to', pick_above, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
+
+
+def test_h8_home_after_retreat_stopped_rises_once():
+    """H8: Verify HOME after STOPPED during RETREAT performs one rise MoveL."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.set_move_result(
+        4, MoveResult(ResultCode.STOPPED, 'stopped during retreat')
+    )
+    runner = MissionRunner(
+        control, _default_perception(), cfg, sleep=lambda _s: None
+    )
+
+    place_outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+    pick_above, grasp = grasp_poses(
+        _default_block(color='RED', confidence=0.9), cfg
+    )
+    assert place_outcome == MissionOutcome(
+        Event.STOPPED, Step.RETREAT, '', 'stopped during retreat'
+    )
+    assert runner.last_target == Pose(
+        pick_above.x, pick_above.y, grasp.z, pick_above.rz
+    )
+
+    calls_before_home = len(control.calls)
+    home_outcome = runner.run_home(threading.Event(), threading.Event())
+
+    assert home_outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert runner.grip_state == GripState.OPEN
+    assert control.calls[calls_before_home:] == [
+        ('recover',),
+        ('move_to', pick_above, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
         ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
         ('gripper', GripperCmd.OPEN),
     ]

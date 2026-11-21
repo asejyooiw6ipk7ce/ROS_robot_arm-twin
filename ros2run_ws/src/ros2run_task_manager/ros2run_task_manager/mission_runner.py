@@ -19,6 +19,11 @@
 #   - [가정] PALLET 검출에서 같은 marker_id가 여러 개 오면 첫 번째 마커를 사용한다.
 #   - [가정] HOME 실행 시 직전 목표(last_target)가 있으면 travel_z로 먼저 MoveL 상승 후
 #     홈으로 이동한다 (아키텍처 8.4 [미결] 보수적 가정).
+#   - SAFE_FINISH·HOME 상승은 last_target.z < travel_z일 때만 수행한다(하강 MoveL 금지).
+#   - MoveTo 응답이 OK이면 목표를, REJECTED이면 직전 값을 유지하고, STOPPED·TIMEOUT·FAILED는
+#     min(목표.z, 직전.z)로 기록한다(직전 값 없으면 목표 그대로).
+#   - 끝나지 않은 이동은 출발점과 목표 사이 어딘가에 있으므로 더 낮은 높이로 본다.
+#     수평 이동은 안전 높이에서만 하고 오르내림은 수직이라는 이동 규칙을 전제로 한다.
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -273,11 +278,22 @@ class MissionRunner:
         timeout_s: float,
         stop: threading.Event,
     ) -> None:
-        """Send a MoveTo request after checking stop and recording last_target."""
+        """Send a MoveTo request and update last_target based on outcome."""
         if stop.is_set():
             raise _MissionStopped('')
-        self.last_target = pose
         result = self._control.move_to(pose, mode, speed, timeout_s)
+        if result.code == ResultCode.OK:
+            self.last_target = pose
+        elif result.code != ResultCode.REJECTED:
+            if self.last_target is None:
+                self.last_target = pose
+            else:
+                self.last_target = Pose(
+                    x=pose.x,
+                    y=pose.y,
+                    z=min(pose.z, self.last_target.z),
+                    rz=pose.rz,
+                )
         _raise_if_not_ok(
             classify_move_result(result, stop_requested=stop.is_set())
         )
@@ -321,8 +337,8 @@ class MissionRunner:
         )
 
     def _move_above_last_target(self, stop: threading.Event) -> None:
-        """Move linearly to travel_z above last_target if one was recorded."""
-        if self.last_target is None:
+        """Move linearly to travel_z above last_target only when below travel_z."""
+        if self.last_target is None or self.last_target.z >= self._cfg.travel_z:
             return
         rise = Pose(
             x=self.last_target.x,
