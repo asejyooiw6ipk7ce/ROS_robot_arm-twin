@@ -11,17 +11,19 @@
 #   - [완료/커밋 3] 3. Unity 명령 중계: hmi/place(PlaceRequest) -> system/place,
 #                        hmi/command(SystemCommand) -> system/command
 #   - [완료/커밋 4] 4. 전역 네임스페이스(/fr5) 지정 및 내부 상대 경로 통일
+#   - [리팩터 2026-11-21] 실행 모델: SingleThreaded+async
+#                        -> MultiThreadedExecutor(4) + MutuallyExclusive 그룹 4개
 #   - [보류] 5. 하트비트 감시 및 그리퍼 상태 미러링: 이번 브랜치 범위에서 제외
 
 import math
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from builtin_interfaces.msg import Time
 from fairino_msgs.msg import RobotNonrtState
 import rclpy
-from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import (
     DurabilityPolicy,
@@ -29,7 +31,6 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from rclpy.task import Future
 from ros2run_interfaces.msg import (
     DetectedObject3D,
     DetectedPallet,
@@ -59,6 +60,7 @@ HMI_COMMAND_SERVICE = 'hmi/command'
 SYSTEM_PLACE_SERVICE = 'system/place'
 SYSTEM_COMMAND_SERVICE = 'system/command'
 SERVICE_TIMEOUT_S = 3.0
+EXECUTOR_NUM_THREADS = 4  # 콜백 그룹 4개와 맞춤. 그룹을 추가하면 함께 늘릴 것
 
 # 서비스 중계 실패 시 Unity에 반환하는 표준 오류 사유 문자열.
 ERR_SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
@@ -168,9 +170,16 @@ class HmiBridgeNode(Node):
     # 1. 관절 미러링: /nonrt_state_data(deg) -> /fr5/hmi/joint_states(rad)
     # 2. 씬 병합/발행: /fr5/perception/scene + /fr5/task/status -> /fr5/hmi/scene (변경 즉시 + 1 Hz)
     # 3. 시스템 상태 캐싱: /fr5/system/status 내부 보관 (Unity는 직접 구독하므로 중계 생략)
-    # 4. Unity 명령 중계: /fr5/hmi/place -> /fr5/system/place, /fr5/hmi/command -> /fr5/system/command
-    # - 실행기 모델: SingleThreadedExecutor에서 async 서비스 콜백이 클라이언트 응답이나 타임아웃을
-    #   await하는 동안에도 STOP 중계, 관절 미러링, 타이머가 멈추지 않도록 Reentrant 그룹을 사용한다.
+    # 4. Unity 명령 중계: /fr5/hmi/place -> /fr5/system/place,
+    #    /fr5/hmi/command -> /fr5/system/command
+    #    (Unity STOP은 소프트 스탑이며 안전 정지는 물리 E-Stop이 담당)
+    # - 실행기 모델: MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS) +
+    #   MutuallyExclusiveCallbackGroup 4개 (control_node.py와 동일한 패턴):
+    #   * _mirror_group: 구독 4개 + 1 Hz 씬 타이머 (직렬 실행 -> 씬/관절 상태 락 불필요)
+    #   * _place_group: hmi/place 서비스 (요청 직렬 처리, 연타 시 스레드 1개만 점유)
+    #   * _stop_group: hmi/command 서비스 (Place 대기 중에도 별도 스레드에서 STOP 처리)
+    #   * _client_group: system/place, system/command 클라이언트 (응답 수신과 대기 분리)
+    # - 서비스 콜백은 _mirror_group 상태를 읽거나 쓰지 않아 추가 락이 필요 없다.
 
     def __init__(
         self,
@@ -205,10 +214,15 @@ class HmiBridgeNode(Node):
         self._last_scene_fingerprint: Optional[tuple[Any, ...]] = None
         self._system_status: Optional[SystemStatus] = None
         self._service_timeout_s = timeout_s
-        # 종료 시 대기 중인 async 서비스 중계 코루틴을 깨워 executor.shutdown() 블로킹을 막는다.
-        self._relay_cancels_lock = threading.Lock()
-        self._pending_relay_cancels: set[Callable[[], None]] = set()
-        self._relay_callback_group = ReentrantCallbackGroup()
+        # 종료 시 Event.wait 대기 중인 중계 콜백을 즉시 깨우기 위한 상태와 락.
+        self._shutting_down = False
+        self._pending_lock = threading.Lock()
+        self._pending_events: set[threading.Event] = set()
+
+        self._mirror_group = MutuallyExclusiveCallbackGroup()
+        self._place_group = MutuallyExclusiveCallbackGroup()
+        self._stop_group = MutuallyExclusiveCallbackGroup()
+        self._client_group = MutuallyExclusiveCallbackGroup()
 
         self._joint_pub = self.create_publisher(
             JointState,
@@ -226,48 +240,56 @@ class HmiBridgeNode(Node):
             ROBOT_STATE_TOPIC,
             self.on_robot_state,
             10,
+            callback_group=self._mirror_group,
         )
         self._perception_scene_sub = self.create_subscription(
             SceneState,
             PERCEPTION_SCENE_TOPIC,
             self.on_perception_scene,
             PERCEPTION_SCENE_QOS,
+            callback_group=self._mirror_group,
         )
         self._task_status_sub = self.create_subscription(
             TaskStatus,
             TASK_STATUS_TOPIC,
             self.on_task_status,
             LATCHED_QOS,
+            callback_group=self._mirror_group,
         )
         self._system_status_sub = self.create_subscription(
             SystemStatus,
             SYSTEM_STATUS_TOPIC,
             self.on_system_status,
             LATCHED_QOS,
+            callback_group=self._mirror_group,
         )
-        self._scene_timer = self.create_timer(period_s, self._on_scene_timer)
+        self._scene_timer = self.create_timer(
+            period_s,
+            self._on_scene_timer,
+            callback_group=self._mirror_group,
+        )
 
         self._system_place_client = self.create_client(
             PlaceRequest,
             SYSTEM_PLACE_SERVICE,
-            callback_group=self._relay_callback_group,
+            callback_group=self._client_group,
         )
         self._system_command_client = self.create_client(
             SystemCommand,
             SYSTEM_COMMAND_SERVICE,
-            callback_group=self._relay_callback_group,
+            callback_group=self._client_group,
         )
         self._hmi_place_srv = self.create_service(
             PlaceRequest,
             HMI_PLACE_SERVICE,
             self.on_unity_place,
-            callback_group=self._relay_callback_group,
+            callback_group=self._place_group,
         )
         self._hmi_command_srv = self.create_service(
             SystemCommand,
             HMI_COMMAND_SERVICE,
             self.on_unity_command,
-            callback_group=self._relay_callback_group,
+            callback_group=self._stop_group,
         )
 
     @property
@@ -284,124 +306,79 @@ class HmiBridgeNode(Node):
         ns = self.get_namespace().rstrip('/')
         return f'{ns}/{name}' if ns else f'/{name}'
 
-    def cancel_pending_relays(self) -> None:
-        """Cancel any in-flight async service relays prior to executor shutdown."""
-        # 메인/종료 스레드와 실행기 스레드가 동시에 set을 순회·수정하지 않도록 스냅샷 후 호출.
-        with self._relay_cancels_lock:
-            callbacks = list(self._pending_relay_cancels)
-        for cancel_cb in callbacks:
-            cancel_cb()
+    def request_shutdown(self) -> None:
+        """Wake any blocked service relay waits prior to executor shutdown."""
+        # 메인/종료 스레드와 실행기 스레드가 동시에 set을 순회·수정하지 않도록 스냅샷 후 깨움.
+        with self._pending_lock:
+            self._shutting_down = True
+            events = list(self._pending_events)
+        for ev in events:
+            ev.set()
 
-    async def _call_service_with_timeout(
+    def _call_service(
         self,
         client: Any,
         request: Any,
         *,
         service_name: str,
-        timeout_s: float,
     ) -> tuple[Optional[Any], Optional[str]]:
-        """Call an upstream ROS 2 service asynchronously with a non-blocking timeout."""
+        """Call an upstream service and wait up to the configured timeout."""
         # 상위 서비스 서버가 내려가 있으면 대기하지 않고 즉시 SERVICE_UNAVAILABLE을 반환한다.
         if not client.service_is_ready():
-            self.get_logger().warning(
-                f'Upstream service {service_name} is unavailable'
-            )
+            self.get_logger().warning(f'Upstream service {service_name} is unavailable')
             return (None, ERR_SERVICE_UNAVAILABLE)
 
         try:
-            upstream_future = client.call_async(request)
+            future = client.call_async(request)
         except Exception as exc:
-            self.get_logger().warning(
-                f'Failed to invoke upstream service {service_name}: {exc}'
-            )
+            self.get_logger().warning(f'Failed to invoke upstream service {service_name}: {exc}')
             return (None, ERR_SERVICE_FAILED)
 
-        # SingleThreadedExecutor는 콜백 내부에서 Future/Event를 동기 블로킹 대기할 수 없다.
-        # 대신 relay_future를 await해 제어권을 실행기에 반환하고, 완료(_on_done)·타임아웃(_on_timeout)·
-        # 종료(_cancel_on_shutdown) 세 경로 중 먼저 도착한 하나만 _try_mark_settled()로 확정한다.
-        relay_future: Future = Future()
-        settle_lock = threading.Lock()
-        settled = False
-        timeout_timer = None
-
-        def _try_mark_settled() -> bool:
-            nonlocal settled
-            with settle_lock:
-                if settled:
-                    return False
-                settled = True
-                return True
-
-        def _on_timeout() -> None:
-            if not _try_mark_settled():
-                return
-            if timeout_timer is not None:
-                timeout_timer.cancel()
-            # 타임아웃된 시퀀스 번호가 Client._pending_requests에 누수되지 않도록 제거한다.
-            try:
-                client.remove_pending_request(upstream_future)
-            except Exception:
-                pass
-            self.get_logger().warning(
-                f'Upstream service {service_name} timed out after {timeout_s:.2f}s'
-            )
-            relay_future.set_result((None, ERR_SERVICE_TIMEOUT))
-
-        def _on_done(fut: Future) -> None:
-            if not _try_mark_settled():
-                return
-            if timeout_timer is not None:
-                timeout_timer.cancel()
-            try:
-                result = fut.result()
-            except Exception as exc:
-                self.get_logger().warning(
-                    f'Upstream service {service_name} raised error: {exc}'
-                )
-                relay_future.set_result((None, ERR_SERVICE_FAILED))
-                return
-            if result is None:
-                self.get_logger().warning(
-                    f'Upstream service {service_name} returned empty response'
-                )
-                relay_future.set_result((None, ERR_SERVICE_FAILED))
-                return
-            relay_future.set_result((result, None))
-
-        def _cancel_on_shutdown() -> None:
-            if not _try_mark_settled():
-                return
-            if timeout_timer is not None:
-                timeout_timer.cancel()
-            try:
-                client.remove_pending_request(upstream_future)
-            except Exception:
-                pass
-            relay_future.set_result((None, ERR_SERVICE_FAILED))
-
-        timeout_timer = self.create_timer(
-            timeout_s,
-            _on_timeout,
-            callback_group=self._relay_callback_group,
-        )
-        with self._relay_cancels_lock:
-            self._pending_relay_cancels.add(_cancel_on_shutdown)
-        upstream_future.add_done_callback(_on_done)
+        done = threading.Event()
+        future.add_done_callback(lambda _f: done.set())
+        if future.done():
+            done.set()
+        with self._pending_lock:
+            if self._shutting_down:
+                done.set()
+            else:
+                self._pending_events.add(done)
         try:
-            return await relay_future
+            done.wait(timeout=self._service_timeout_s)
         finally:
-            # 타이머 콜백 자체가 아닌 코루틴 복귀 후 finally에서 destroy_timer를 호출해야 안전하다.
-            with self._relay_cancels_lock:
-                self._pending_relay_cancels.discard(_cancel_on_shutdown)
-            timeout_timer.cancel()
-            self.destroy_timer(timeout_timer)
+            with self._pending_lock:
+                self._pending_events.discard(done)
 
-    async def on_unity_place(
+        if not future.done():
+            # 타임아웃 또는 종료 요청: 대기 중인 시퀀스 번호가 누수되지 않게 제거
+            try:
+                client.remove_pending_request(future)
+            except Exception:
+                pass
+            if self._shutting_down:
+                return (None, ERR_SERVICE_FAILED)
+            self.get_logger().warning(
+                f'Upstream service {service_name} timed out after '
+                f'{self._service_timeout_s:.2f}s'
+            )
+            return (None, ERR_SERVICE_TIMEOUT)
+
+        try:
+            result = future.result()
+        except Exception as exc:
+            self.get_logger().warning(f'Upstream service {service_name} raised error: {exc}')
+            return (None, ERR_SERVICE_FAILED)
+        if result is None:
+            self.get_logger().warning(f'Upstream service {service_name} returned empty response')
+            return (None, ERR_SERVICE_FAILED)
+        return (result, None)
+
+    def on_unity_place(
         self,
         request: PlaceRequest.Request,
         response: Optional[PlaceRequest.Response] = None,
     ) -> PlaceRequest.Response:
-        """Relay Unity PlaceRequest to /fr5/system/place asynchronously."""
+        """Relay Unity PlaceRequest to /fr5/system/place synchronously."""
         if response is None:
             response = PlaceRequest.Response()
 
@@ -411,11 +388,10 @@ class HmiBridgeNode(Node):
             color=str(request.color),
             marker_id=int(request.marker_id),
         )
-        upstream_res, err = await self._call_service_with_timeout(
+        upstream_res, err = self._call_service(
             self._system_place_client,
             upstream_req,
             service_name=self._resolved_name(SYSTEM_PLACE_SERVICE),
-            timeout_s=self._service_timeout_s,
         )
         if err is not None or upstream_res is None:
             response.accepted = False
@@ -428,16 +404,17 @@ class HmiBridgeNode(Node):
         response.mission_id = int(upstream_res.mission_id)
         return response
 
-    async def on_unity_command(
+    def on_unity_command(
         self,
         request: SystemCommand.Request,
         response: Optional[SystemCommand.Response] = None,
     ) -> SystemCommand.Response:
-        """Relay Unity STOP command to /fr5/system/command asynchronously."""
+        """Relay Unity STOP command to /fr5/system/command synchronously."""
         if response is None:
             response = SystemCommand.Response()
 
-        # 안전 정책상 Unity는 비상/소프트 정지(STOP)만 요청할 수 있고 START/HOME 등은 거부한다.
+        # Unity STOP은 소프트 스탑이며 안전 정지는 물리 E-Stop이 담당한다.
+        # Unity 경로에서는 STOP만 허용하고 START/HOME/RESET/MANUAL 등은 거부한다.
         cmd = int(request.cmd)
         if cmd != SystemCommand.Request.STOP:
             self.get_logger().warning(
@@ -452,11 +429,10 @@ class HmiBridgeNode(Node):
             cmd=SystemCommand.Request.STOP,
             param='',
         )
-        upstream_res, err = await self._call_service_with_timeout(
+        upstream_res, err = self._call_service(
             self._system_command_client,
             upstream_req,
             service_name=self._resolved_name(SYSTEM_COMMAND_SERVICE),
-            timeout_s=self._service_timeout_s,
         )
         if err is not None or upstream_res is None:
             response.accepted = False
@@ -638,22 +614,21 @@ class HmiBridgeNode(Node):
 
 
 def main(args: Optional[list[str]] = None) -> None:
-    """Run HmiBridgeNode on a SingleThreadedExecutor."""
+    """Run HmiBridgeNode on a MultiThreadedExecutor."""
     rclpy.init(args=args)
     node: Optional[HmiBridgeNode] = None
-    executor: Optional[SingleThreadedExecutor] = None
+    executor: Optional[MultiThreadedExecutor] = None
     try:
         node = HmiBridgeNode()
-        executor = SingleThreadedExecutor()
+        executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
         executor.add_node(node)
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        # async 서비스 콜백이 await 중이면 shutdown()이 _WorkTracker 대기로 멈출 수 있으므로
-        # 진행 중인 중계 Future/타이머를 먼저 취소하고 유한 타임아웃으로 실행기를 종료한다.
+        # 종료 시 Event.wait 대기 중인 중계 스레드를 먼저 깨워 executor.shutdown() 블로킹을 막는다.
         if node is not None:
-            node.cancel_pending_relays()
+            node.request_shutdown()
         if executor is not None:
             executor.shutdown(timeout_sec=1.0)
         if node is not None:

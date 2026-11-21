@@ -3,8 +3,8 @@
 <package format="3">
   <name>ros2run_hmi_bridge</name>
   <version>0.0.0</version>
-  <description>Unity와 로봇 시스템 사이의 중계 노드 (골격)</description>
-  <maintainer email="TODO@TODO">TODO</maintainer>
+  <description>Unity와 로봇 시스템 사이의 중계 노드</description>
+  <maintainer email="changminc@gmail.com">changmin</maintainer>
   <license>TODO: License declaration</license>
 
   <depend>rclpy</depend>

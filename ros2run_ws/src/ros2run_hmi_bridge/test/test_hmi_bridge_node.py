@@ -1,5 +1,6 @@
 """Unit and integration tests for HmiBridgeNode mirroring, relay, and namespace."""
 
+import contextlib
 import math
 import os
 import threading
@@ -9,8 +10,8 @@ from builtin_interfaces.msg import Time
 from fairino_msgs.msg import RobotNonrtState
 import pytest
 import rclpy
-from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import (
     DurabilityPolicy,
@@ -18,7 +19,6 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from rclpy.task import Future
 from ros2run_interfaces.msg import (
     DetectedObject3D,
     DetectedPallet,
@@ -31,9 +31,11 @@ from sensor_msgs.msg import JointState
 
 from ros2run_hmi_bridge.hmi_bridge_node import (
     DEFAULT_NAMESPACE,
+    ERR_SERVICE_FAILED,
     ERR_SERVICE_TIMEOUT,
     ERR_SERVICE_UNAVAILABLE,
     ERR_UNSUPPORTED_COMMAND,
+    EXECUTOR_NUM_THREADS,
     HMI_COMMAND_SERVICE,
     HMI_PLACE_SERVICE,
     HMI_SCENE_TOPIC,
@@ -43,7 +45,6 @@ from ros2run_hmi_bridge.hmi_bridge_node import (
     LATCHED_QOS,
     PERCEPTION_SCENE_TOPIC,
     ROBOT_STATE_TOPIC,
-    SERVICE_TIMEOUT_S,
     SYSTEM_COMMAND_SERVICE,
     SYSTEM_PLACE_SERVICE,
     SYSTEM_STATUS_TOPIC,
@@ -988,19 +989,41 @@ def test_ros_hmi_scene_transient_local_delivers_to_late_subscriber():
 
 
 # =============================================================================
-# [3. Unity 명령 중계 테스트] /fr5/hmi/place, /fr5/hmi/command(STOP) 비동기 중계
+# [3. Unity 명령 중계 테스트] /fr5/hmi/place, /fr5/hmi/command(STOP) 동기 중계
 # =============================================================================
 
 
-def _run_coro_sync(coro):
-    """Run a coroutine that completes without suspending and return its result."""
-    # 서비스 미가용/명령 거부처럼 즉시 반환되는 코루틴 경로를 실행기 없이 단위 검증하는 헬퍼.
+def _wait_ready(*clients, timeout_s: float = 3.0) -> None:
+    """Poll until every ROS 2 service client discovers its server."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if all(client.service_is_ready() for client in clients):
+            return
+        time.sleep(0.02)
+    for client in clients:
+        assert client.service_is_ready()
+
+
+def _wait_future(future, timeout_s: float = 3.0) -> bool:
+    """Poll a ROS 2 service future until done or timeout expires."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and not future.done():
+        time.sleep(0.01)
+    return future.done()
+
+
+@contextlib.contextmanager
+def _spinning(executor, on_shutdown=None):
+    """Spin an executor on a daemon thread and shut it down cleanly on exit."""
+    thread = threading.Thread(target=executor.spin, daemon=True)
+    thread.start()
     try:
-        yielded = coro.send(None)
-    except StopIteration as stop:
-        return stop.value
-    coro.close()
-    raise AssertionError(f'Coroutine unexpectedly yielded {yielded!r}')
+        yield
+    finally:
+        if on_shutdown is not None:
+            on_shutdown()
+        executor.shutdown(timeout_sec=1.0)
+        thread.join(timeout=2.5)
 
 
 @pytest.mark.parametrize('bad_timeout', [0.0, -1.0, math.nan, math.inf])
@@ -1011,177 +1034,330 @@ def test_service_timeout_validation_rejects_invalid_values(bad_timeout):
         HmiBridgeNode(service_timeout_s=bad_timeout)
 
 
-def test_on_unity_place_returns_service_unavailable_when_upstream_missing():
-    """Verify on_unity_place returns SERVICE_UNAVAILABLE without blocking."""
-    # 목적: /fr5/system/place 미가용 시 대기 없이 거부 사유를 돌려주는지 확인.
-    node = HmiBridgeNode(scene_publish_period_s=60.0)
-    try:
-        res = _run_coro_sync(
-            node.on_unity_place(
-                PlaceRequest.Request(color='RED', marker_id=3),
-                PlaceRequest.Response(),
-            )
-        )
-        assert res.accepted is False
-        assert res.message == ERR_SERVICE_UNAVAILABLE
-        assert res.mission_id == 0
-    finally:
-        node.destroy_node()
-
-
-@pytest.mark.parametrize(
-    'unsupported_cmd',
-    [
-        SystemCommand.Request.START,
-        SystemCommand.Request.HOME,
-        SystemCommand.Request.RESET,
-        SystemCommand.Request.MANUAL,
-        99,
-    ],
-)
-def test_on_unity_command_rejects_non_stop_commands(unsupported_cmd):
-    """Verify on_unity_command rejects any cmd other than STOP."""
-    # 목적: Unity 경로에서 STOP 외 명령(START/HOME/RESET/MANUAL 등)을 차단.
-    node = HmiBridgeNode(scene_publish_period_s=60.0)
-    try:
-        res = _run_coro_sync(
-            node.on_unity_command(
-                SystemCommand.Request(cmd=unsupported_cmd, param='{}'),
-                SystemCommand.Response(),
-            )
-        )
-        assert res.accepted is False
-        assert res.message == ERR_UNSUPPORTED_COMMAND
-    finally:
-        node.destroy_node()
-
-
-def test_on_unity_command_stop_returns_service_unavailable_when_upstream_missing():
-    """Verify on_unity_command(STOP) returns SERVICE_UNAVAILABLE if server is absent."""
-    # 목적: /fr5/system/command 미가용 시 STOP 중계가 SERVICE_UNAVAILABLE을 반환하는지 확인.
-    node = HmiBridgeNode(scene_publish_period_s=60.0)
-    try:
-        res = _run_coro_sync(
-            node.on_unity_command(
-                SystemCommand.Request(cmd=SystemCommand.Request.STOP, param=''),
-                SystemCommand.Response(),
-            )
-        )
-        assert res.accepted is False
-        assert res.message == ERR_SERVICE_UNAVAILABLE
-    finally:
-        node.destroy_node()
-
-
-def test_ros_unity_place_relays_accept_and_reject_responses():
+def test_t1_unity_place_relays_upstream_accept_and_reject():
     """Verify /fr5/hmi/place relays accepted and rejected /fr5/system/place replies."""
-    # 목적: 수락(mission_id 포함)과 거부(BUSY 등) 응답이 Unity 클라이언트에 그대로 전달됨을 확인.
-    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0)
-    peer_node = Node('test_hmi_place_peer')
+    # T1 목적: 가짜 system/place의 수락(mission_id 포함)·거부 응답이 그대로 중계됨을 검증.
+    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=0.5)
+    peer_node = Node('test_t1_place_peer')
     captured_requests: list[tuple[str, int]] = []
     next_reply = {'accepted': True, 'message': 'OK', 'mission_id': 42}
 
     def _on_system_place(req, res):
-        captured_requests.append((req.color, req.marker_id))
+        captured_requests.append((str(req.color), int(req.marker_id)))
         res.accepted = next_reply['accepted']
         res.message = next_reply['message']
         res.mission_id = next_reply['mission_id']
         return res
 
-    peer_node.create_service(
-        PlaceRequest,
-        _fr5_name(SYSTEM_PLACE_SERVICE),
-        _on_system_place,
-    )
-    hmi_place_client = peer_node.create_client(
-        PlaceRequest,
-        _fr5_name(HMI_PLACE_SERVICE),
-    )
+    peer_node.create_service(PlaceRequest, _fr5_name(SYSTEM_PLACE_SERVICE), _on_system_place)
+    hmi_place_client = peer_node.create_client(PlaceRequest, _fr5_name(HMI_PLACE_SERVICE))
 
-    executor = SingleThreadedExecutor()
-    executor.add_node(hmi_node)
-    executor.add_node(peer_node)
-    spin_thread = threading.Thread(target=executor.spin, daemon=True)
-    spin_thread.start()
+    hmi_executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
+    hmi_executor.add_node(hmi_node)
+    peer_executor = SingleThreadedExecutor()
+    peer_executor.add_node(peer_node)
 
     try:
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if (
-                hmi_place_client.service_is_ready()
-                and hmi_node._system_place_client.service_is_ready()
-            ):
-                break
-            time.sleep(0.02)
+        with (
+            _spinning(hmi_executor, on_shutdown=hmi_node.request_shutdown),
+            _spinning(peer_executor),
+        ):
+            _wait_ready(hmi_place_client, hmi_node._system_place_client)
 
-        assert hmi_place_client.service_is_ready()
-        assert hmi_node._system_place_client.service_is_ready()
+            future_ok = hmi_place_client.call_async(
+                PlaceRequest.Request(color='RED', marker_id=3)
+            )
+            assert _wait_future(future_ok)
+            res_ok = future_ok.result()
+            assert res_ok.accepted is True
+            assert res_ok.message == 'OK'
+            assert res_ok.mission_id == 42
 
-        future_ok = hmi_place_client.call_async(
-            PlaceRequest.Request(color='RED', marker_id=3)
-        )
-        done_deadline = time.monotonic() + 3.0
-        while time.monotonic() < done_deadline and not future_ok.done():
-            time.sleep(0.02)
-        assert future_ok.done()
-        res_ok = future_ok.result()
-        assert res_ok.accepted is True
-        assert res_ok.message == 'OK'
-        assert res_ok.mission_id == 42
+            next_reply['accepted'] = False
+            next_reply['message'] = 'BUSY'
+            next_reply['mission_id'] = 0
 
-        next_reply['accepted'] = False
-        next_reply['message'] = 'BUSY'
-        next_reply['mission_id'] = 0
-
-        future_rej = hmi_place_client.call_async(
-            PlaceRequest.Request(color='BLUE', marker_id=1)
-        )
-        done_deadline = time.monotonic() + 3.0
-        while time.monotonic() < done_deadline and not future_rej.done():
-            time.sleep(0.02)
-        assert future_rej.done()
-        res_rej = future_rej.result()
-        assert res_rej.accepted is False
-        assert res_rej.message == 'BUSY'
-        assert res_rej.mission_id == 0
-        assert captured_requests == [('RED', 3), ('BLUE', 1)]
+            future_rej = hmi_place_client.call_async(
+                PlaceRequest.Request(color='BLUE', marker_id=1)
+            )
+            assert _wait_future(future_rej)
+            res_rej = future_rej.result()
+            assert res_rej.accepted is False
+            assert res_rej.message == 'BUSY'
+            assert res_rej.mission_id == 0
+            assert captured_requests == [('RED', 3), ('BLUE', 1)]
     finally:
-        executor.shutdown(timeout_sec=1.0)
-        spin_thread.join(timeout=2.0)
         peer_node.destroy_node()
         hmi_node.destroy_node()
 
 
-def test_ros_unity_place_default_3s_timeout_does_not_block_executor_or_stop():
-    """Verify 3 s timeout on /fr5/hmi/place keeps SingleThreadedExecutor responsive."""
-    # 목적: HmiBridgeNode가 단독 SingleThreadedExecutor로 동작하는 상태에서
-    # /fr5/system/place가 3 s 무응답(hang)이어도 관절 미러링·STOP 중계·3 s 타임아웃이
-    # 서로 막히지 않고 정상 동작하는지 통합 검증한다.
-    # - mock/peer 노드를 별도 실행기로 분리해 mock 서버의 async hang과 HmiBridge 실행기를 격리한다.
-    # - hang_entered/hang_exited로 종료 시 hung 목 코루틴이 완료된 뒤 shutdown()을 호출해
-    #   rclpy _WorkTracker 무한 대기를 방지한다.
-    assert SERVICE_TIMEOUT_S == 3.0
-    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0)
-    mock_node = Node('test_mock_system_servers')
-    peer_node = Node('test_unity_concurrent_peer')
+def test_t2_unity_command_stop_normalizes_param_and_relays_response():
+    """Verify /fr5/hmi/command(STOP) clears param and relays upstream replies."""
+    # T2 목적: Unity STOP 중계 시 param='' 정규화 및 상위 수락·거부 응답 전달을 검증.
+    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=0.5)
+    peer_node = Node('test_t2_command_peer')
+    captured_requests: list[tuple[int, str]] = []
+    next_reply = {'accepted': True, 'message': 'STOPPED'}
 
-    mock_group = ReentrantCallbackGroup()
-    hang_future = Future()
-    hang_entered = threading.Event()
-    hang_exited = threading.Event()
+    def _on_system_command(req, res):
+        captured_requests.append((int(req.cmd), str(req.param)))
+        res.accepted = next_reply['accepted']
+        res.message = next_reply['message']
+        return res
+
+    peer_node.create_service(
+        SystemCommand,
+        _fr5_name(SYSTEM_COMMAND_SERVICE),
+        _on_system_command,
+    )
+    hmi_command_client = peer_node.create_client(SystemCommand, _fr5_name(HMI_COMMAND_SERVICE))
+
+    hmi_executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
+    hmi_executor.add_node(hmi_node)
+    peer_executor = SingleThreadedExecutor()
+    peer_executor.add_node(peer_node)
+
+    try:
+        with (
+            _spinning(hmi_executor, on_shutdown=hmi_node.request_shutdown),
+            _spinning(peer_executor),
+        ):
+            _wait_ready(hmi_command_client, hmi_node._system_command_client)
+
+            fut_ok = hmi_command_client.call_async(
+                SystemCommand.Request(cmd=SystemCommand.Request.STOP, param='ignored')
+            )
+            assert _wait_future(fut_ok)
+            res_ok = fut_ok.result()
+            assert res_ok.accepted is True
+            assert res_ok.message == 'STOPPED'
+
+            next_reply['accepted'] = False
+            next_reply['message'] = 'ALREADY_STOPPED'
+
+            fut_rej = hmi_command_client.call_async(
+                SystemCommand.Request(cmd=SystemCommand.Request.STOP, param='{"force": true}')
+            )
+            assert _wait_future(fut_rej)
+            res_rej = fut_rej.result()
+            assert res_rej.accepted is False
+            assert res_rej.message == 'ALREADY_STOPPED'
+            assert captured_requests == [
+                (SystemCommand.Request.STOP, ''),
+                (SystemCommand.Request.STOP, ''),
+            ]
+    finally:
+        peer_node.destroy_node()
+        hmi_node.destroy_node()
+
+
+def test_t3_unity_command_rejects_non_stop_without_calling_upstream():
+    """Verify non-STOP commands return UNSUPPORTED_COMMAND without invoking upstream."""
+    # T3 목적: START/HOME/RESET/MANUAL 등은 상위 system/command 호출 없이 차단됨을 검증.
+    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=0.5)
+    peer_node = Node('test_t3_reject_peer')
+    upstream_calls: list[tuple[int, str]] = []
+
+    def _on_system_command(req, res):
+        upstream_calls.append((int(req.cmd), str(req.param)))
+        res.accepted = True
+        res.message = 'SHOULD_NOT_BE_CALLED'
+        return res
+
+    peer_node.create_service(
+        SystemCommand,
+        _fr5_name(SYSTEM_COMMAND_SERVICE),
+        _on_system_command,
+    )
+    hmi_command_client = peer_node.create_client(SystemCommand, _fr5_name(HMI_COMMAND_SERVICE))
+
+    hmi_executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
+    hmi_executor.add_node(hmi_node)
+    peer_executor = SingleThreadedExecutor()
+    peer_executor.add_node(peer_node)
+
+    try:
+        with (
+            _spinning(hmi_executor, on_shutdown=hmi_node.request_shutdown),
+            _spinning(peer_executor),
+        ):
+            _wait_ready(hmi_command_client, hmi_node._system_command_client)
+
+            for unsupported_cmd in (
+                SystemCommand.Request.START,
+                SystemCommand.Request.HOME,
+                SystemCommand.Request.RESET,
+                SystemCommand.Request.MANUAL,
+                99,
+            ):
+                future = hmi_command_client.call_async(
+                    SystemCommand.Request(cmd=unsupported_cmd, param='{}')
+                )
+                assert _wait_future(future)
+                res = future.result()
+                assert res.accepted is False
+                assert res.message == ERR_UNSUPPORTED_COMMAND
+
+            assert upstream_calls == []
+    finally:
+        peer_node.destroy_node()
+        hmi_node.destroy_node()
+
+
+def test_t4_missing_upstream_service_returns_unavailable_immediately():
+    """Verify missing upstream servers yield SERVICE_UNAVAILABLE without waiting."""
+    # T4 목적: 상위 서비스 미기동 시 타임아웃 대기 없이 즉시 SERVICE_UNAVAILABLE 반환을 검증.
+    timeout_s = 0.5
+    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=timeout_s)
+    peer_node = Node('test_t4_unavailable_peer')
+
+    hmi_place_client = peer_node.create_client(PlaceRequest, _fr5_name(HMI_PLACE_SERVICE))
+    hmi_command_client = peer_node.create_client(SystemCommand, _fr5_name(HMI_COMMAND_SERVICE))
+
+    hmi_executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
+    hmi_executor.add_node(hmi_node)
+    peer_executor = SingleThreadedExecutor()
+    peer_executor.add_node(peer_node)
+
+    try:
+        with (
+            _spinning(hmi_executor, on_shutdown=hmi_node.request_shutdown),
+            _spinning(peer_executor),
+        ):
+            _wait_ready(hmi_place_client, hmi_command_client)
+
+            t_place = time.monotonic()
+            place_fut = hmi_place_client.call_async(
+                PlaceRequest.Request(color='RED', marker_id=1)
+            )
+            assert _wait_future(place_fut, timeout_s=1.0)
+            place_elapsed = time.monotonic() - t_place
+            place_res = place_fut.result()
+            assert place_elapsed < timeout_s / 2
+            assert place_res.accepted is False
+            assert place_res.message == ERR_SERVICE_UNAVAILABLE
+            assert place_res.mission_id == 0
+
+            t_cmd = time.monotonic()
+            cmd_fut = hmi_command_client.call_async(
+                SystemCommand.Request(cmd=SystemCommand.Request.STOP, param='')
+            )
+            assert _wait_future(cmd_fut, timeout_s=1.0)
+            cmd_elapsed = time.monotonic() - t_cmd
+            cmd_res = cmd_fut.result()
+            assert cmd_elapsed < timeout_s / 2
+            assert cmd_res.accepted is False
+            assert cmd_res.message == ERR_SERVICE_UNAVAILABLE
+    finally:
+        peer_node.destroy_node()
+        hmi_node.destroy_node()
+
+
+def test_t5_slow_upstream_times_out_and_clears_pending_requests():
+    """Verify slow upstream calls return TIMEOUT and remove client pending requests."""
+    # T5 목적: 상위 응답 지연 시 TIMEOUT 반환 및 client._pending_requests 누수 없음을 검증.
+    timeout_s = 0.5
+    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=timeout_s)
+    mock_node = Node('test_t5_slow_upstream')
+    peer_node = Node('test_t5_timeout_peer')
+
+    mock_place_group = MutuallyExclusiveCallbackGroup()
+    mock_cmd_group = MutuallyExclusiveCallbackGroup()
+
+    def _slow_place(req, res):
+        time.sleep(0.9)
+        res.accepted = True
+        res.message = 'LATE_PLACE'
+        res.mission_id = 99
+        return res
+
+    def _slow_command(req, res):
+        time.sleep(0.9)
+        res.accepted = True
+        res.message = 'LATE_STOP'
+        return res
+
+    mock_node.create_service(
+        PlaceRequest,
+        _fr5_name(SYSTEM_PLACE_SERVICE),
+        _slow_place,
+        callback_group=mock_place_group,
+    )
+    mock_node.create_service(
+        SystemCommand,
+        _fr5_name(SYSTEM_COMMAND_SERVICE),
+        _slow_command,
+        callback_group=mock_cmd_group,
+    )
+    hmi_place_client = peer_node.create_client(PlaceRequest, _fr5_name(HMI_PLACE_SERVICE))
+    hmi_command_client = peer_node.create_client(SystemCommand, _fr5_name(HMI_COMMAND_SERVICE))
+
+    hmi_executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
+    hmi_executor.add_node(hmi_node)
+    mock_executor = MultiThreadedExecutor(num_threads=2)
+    mock_executor.add_node(mock_node)
+    peer_executor = SingleThreadedExecutor()
+    peer_executor.add_node(peer_node)
+
+    try:
+        with (
+            _spinning(hmi_executor, on_shutdown=hmi_node.request_shutdown),
+            _spinning(mock_executor),
+            _spinning(peer_executor),
+        ):
+            _wait_ready(
+                hmi_place_client,
+                hmi_command_client,
+                hmi_node._system_place_client,
+                hmi_node._system_command_client,
+            )
+
+            place_fut = hmi_place_client.call_async(
+                PlaceRequest.Request(color='RED', marker_id=2)
+            )
+            assert _wait_future(place_fut, timeout_s=2.0)
+            place_res = place_fut.result()
+            assert place_res.accepted is False
+            assert place_res.message == ERR_SERVICE_TIMEOUT
+            assert place_res.mission_id == 0
+            assert len(hmi_node._system_place_client._pending_requests) == 0
+
+            cmd_fut = hmi_command_client.call_async(
+                SystemCommand.Request(cmd=SystemCommand.Request.STOP, param='')
+            )
+            assert _wait_future(cmd_fut, timeout_s=2.0)
+            cmd_res = cmd_fut.result()
+            assert cmd_res.accepted is False
+            assert cmd_res.message == ERR_SERVICE_TIMEOUT
+            assert len(hmi_node._system_command_client._pending_requests) == 0
+    finally:
+        peer_node.destroy_node()
+        mock_node.destroy_node()
+        hmi_node.destroy_node()
+
+
+def test_t6_stop_and_joint_mirroring_proceed_while_place_is_blocked():
+    """Verify STOP relay and joint mirroring proceed promptly while Place is waiting."""
+    # T6 목적: Place가 상위 응답 대기로 Event.wait 중인 동안에도
+    # 별도 콜백 그룹의 STOP 중계와 관절 미러링이 Place 타임아웃보다 먼저 완료됨을 검증.
+    timeout_s = 0.8
+    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=timeout_s)
+    mock_place_node = Node('test_t6_slow_place')
+    peer_node = Node('test_t6_peer')
+
+    place_entered = threading.Event()
     stop_requests: list[tuple[int, str]] = []
     joint_received: list[JointState] = []
     joint_event = threading.Event()
 
-    async def _hung_system_place(req, res):
-        hang_entered.set()
-        try:
-            await hang_future
-            return res
-        finally:
-            hang_exited.set()
+    def _slow_system_place(req, res):
+        place_entered.set()
+        time.sleep(1.2)
+        res.accepted = True
+        res.message = 'TOO_LATE'
+        return res
 
-    def _on_system_command(req, res):
+    def _fast_system_command(req, res):
         stop_requests.append((int(req.cmd), str(req.param)))
         res.accepted = True
         res.message = 'STOPPED'
@@ -1191,27 +1367,18 @@ def test_ros_unity_place_default_3s_timeout_does_not_block_executor_or_stop():
         joint_received.append(msg)
         joint_event.set()
 
-    mock_node.create_service(
+    mock_place_node.create_service(
         PlaceRequest,
         _fr5_name(SYSTEM_PLACE_SERVICE),
-        _hung_system_place,
-        callback_group=mock_group,
+        _slow_system_place,
     )
-    mock_node.create_service(
+    peer_node.create_service(
         SystemCommand,
         _fr5_name(SYSTEM_COMMAND_SERVICE),
-        _on_system_command,
-        callback_group=mock_group,
+        _fast_system_command,
     )
-
-    hmi_place_client = peer_node.create_client(
-        PlaceRequest,
-        _fr5_name(HMI_PLACE_SERVICE),
-    )
-    hmi_command_client = peer_node.create_client(
-        SystemCommand,
-        _fr5_name(HMI_COMMAND_SERVICE),
-    )
+    hmi_place_client = peer_node.create_client(PlaceRequest, _fr5_name(HMI_PLACE_SERVICE))
+    hmi_command_client = peer_node.create_client(SystemCommand, _fr5_name(HMI_COMMAND_SERVICE))
     state_pub = peer_node.create_publisher(RobotNonrtState, ROBOT_STATE_TOPIC, 10)
     peer_node.create_subscription(
         JointState,
@@ -1220,178 +1387,128 @@ def test_ros_unity_place_default_3s_timeout_does_not_block_executor_or_stop():
         10,
     )
 
-    hmi_executor = SingleThreadedExecutor()
+    hmi_executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
     hmi_executor.add_node(hmi_node)
-    hmi_thread = threading.Thread(target=hmi_executor.spin, daemon=True)
-    hmi_thread.start()
-
-    peer_executor = SingleThreadedExecutor()
-    peer_executor.add_node(mock_node)
+    mock_place_executor = SingleThreadedExecutor()
+    mock_place_executor.add_node(mock_place_node)
+    peer_executor = MultiThreadedExecutor(num_threads=2)
     peer_executor.add_node(peer_node)
-    peer_thread = threading.Thread(target=peer_executor.spin, daemon=True)
-    peer_thread.start()
 
     try:
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if (
-                hmi_place_client.service_is_ready()
-                and hmi_command_client.service_is_ready()
-                and hmi_node._system_place_client.service_is_ready()
-                and hmi_node._system_command_client.service_is_ready()
-                and state_pub.get_subscription_count() >= 1
-                and hmi_node._joint_pub.get_subscription_count() >= 1
+        with (
+            _spinning(hmi_executor, on_shutdown=hmi_node.request_shutdown),
+            _spinning(mock_place_executor),
+            _spinning(peer_executor),
+        ):
+            _wait_ready(
+                hmi_place_client,
+                hmi_command_client,
+                hmi_node._system_place_client,
+                hmi_node._system_command_client,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and (
+                state_pub.get_subscription_count() < 1
+                or hmi_node._joint_pub.get_subscription_count() < 1
             ):
-                break
-            time.sleep(0.02)
+                time.sleep(0.02)
+            assert state_pub.get_subscription_count() >= 1
+            assert hmi_node._joint_pub.get_subscription_count() >= 1
 
-        assert hmi_place_client.service_is_ready()
-        assert hmi_command_client.service_is_ready()
-        assert hmi_node._system_place_client.service_is_ready()
-        assert hmi_node._system_command_client.service_is_ready()
+            place_future = hmi_place_client.call_async(
+                PlaceRequest.Request(color='GREEN', marker_id=2)
+            )
+            assert place_entered.wait(timeout=2.0)
 
-        t_start = time.monotonic()
-        place_future = hmi_place_client.call_async(
-            PlaceRequest.Request(color='GREEN', marker_id=2)
-        )
+            t_stop = time.monotonic()
+            stop_future = hmi_command_client.call_async(
+                SystemCommand.Request(cmd=SystemCommand.Request.STOP, param='ignored')
+            )
+            assert _wait_future(stop_future, timeout_s=timeout_s / 2)
+            stop_elapsed = time.monotonic() - t_stop
+            stop_res = stop_future.result()
+            assert stop_elapsed < timeout_s / 2
+            assert stop_res.accepted is True
+            assert stop_res.message == 'STOPPED'
+            assert stop_requests == [(SystemCommand.Request.STOP, '')]
+            assert not place_future.done()
 
-        # PlaceRequest가 대기 중인 동안에도 관절 미러링과 STOP 명령은 즉시 처리되어야 한다.
-        time.sleep(0.15)
-        state_pub.publish(_make_nonrt_state((10.0, -20.0, 30.0, -40.0, 50.0, -60.0)))
-        assert joint_event.wait(timeout=1.0)
-        assert len(joint_received) >= 1
+            sample_deg = (10.0, -20.0, 30.0, -40.0, 50.0, -60.0)
+            state_pub.publish(_make_nonrt_state(sample_deg))
+            assert joint_event.wait(timeout=timeout_s / 2)
+            assert list(joint_received[-1].position) == pytest.approx(
+                [math.radians(val) for val in sample_deg]
+            )
 
-        stop_future = hmi_command_client.call_async(
-            SystemCommand.Request(cmd=SystemCommand.Request.STOP, param='ignored')
-        )
-        stop_deadline = time.monotonic() + 1.0
-        while time.monotonic() < stop_deadline and not stop_future.done():
-            time.sleep(0.02)
-        assert stop_future.done()
-        stop_res = stop_future.result()
-        assert stop_res.accepted is True
-        assert stop_res.message == 'STOPPED'
-        assert stop_requests == [(SystemCommand.Request.STOP, '')]
-        assert not place_future.done()
-
-        place_deadline = time.monotonic() + 5.0
-        while time.monotonic() < place_deadline and not place_future.done():
-            time.sleep(0.02)
-        elapsed = time.monotonic() - t_start
-        assert place_future.done()
-        place_res = place_future.result()
-        assert 2.5 <= elapsed <= 5.0
-        assert place_res.accepted is False
-        assert place_res.message == ERR_SERVICE_TIMEOUT
-        assert place_res.mission_id == 0
+            assert _wait_future(place_future, timeout_s=2.0)
+            place_res = place_future.result()
+            assert place_res.accepted is False
+            assert place_res.message == ERR_SERVICE_TIMEOUT
+            assert place_res.mission_id == 0
+            assert len(hmi_node._system_place_client._pending_requests) == 0
     finally:
-        if not hang_future.done():
-            hang_future.set_result(None)
-        if hang_entered.is_set():
-            hang_exited.wait(timeout=2.0)
-        hmi_node.cancel_pending_relays()
-        peer_executor.shutdown(timeout_sec=1.0)
-        hmi_executor.shutdown(timeout_sec=1.0)
-        peer_thread.join(timeout=2.0)
-        hmi_thread.join(timeout=2.0)
         peer_node.destroy_node()
-        mock_node.destroy_node()
+        mock_place_node.destroy_node()
         hmi_node.destroy_node()
 
 
-def test_ros_unity_command_stop_relays_rejection_and_handles_timeout():
-    """Verify /fr5/hmi/command(STOP) relays rejections and returns TIMEOUT on hang."""
-    # 목적: STOP 요청의 상위 거부 사유 전달 및 행(hang) 시 0.3 s 타임아웃 처리를 검증한다.
-    # hung 목 콜백 종료 동기화(hang_entered/hang_exited)로 _WorkTracker 데드락을 방지한다.
-    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=0.3)
-    mock_node = Node('test_mock_cmd_server')
-    peer_node = Node('test_unity_cmd_client')
+def test_t7_request_shutdown_unblocks_waiting_place_immediately():
+    """Verify request_shutdown() wakes a waiting Place call with SERVICE_CALL_FAILED."""
+    # T7 목적: Place 대기 중 request_shutdown() 호출 시 타임아웃 전에 즉시 해제되고
+    # SERVICE_CALL_FAILED를 반환하며 pending request가 남지 않음을 검증.
+    timeout_s = 1.0
+    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=timeout_s)
+    mock_node = Node('test_t7_slow_place')
+    peer_node = Node('test_t7_peer')
+    place_entered = threading.Event()
 
-    mock_group = ReentrantCallbackGroup()
-    hang_future = Future()
-    hang_entered = threading.Event()
-    hang_exited = threading.Event()
-    mode = {'hang': False}
-
-    async def _on_system_command(req, res):
-        if mode['hang']:
-            hang_entered.set()
-            try:
-                await hang_future
-                return res
-            finally:
-                hang_exited.set()
-        res.accepted = False
-        res.message = 'ALREADY_STOPPED'
+    def _slow_system_place(req, res):
+        place_entered.set()
+        time.sleep(1.4)
+        res.accepted = True
+        res.message = 'TOO_LATE'
         return res
 
     mock_node.create_service(
-        SystemCommand,
-        _fr5_name(SYSTEM_COMMAND_SERVICE),
-        _on_system_command,
-        callback_group=mock_group,
+        PlaceRequest,
+        _fr5_name(SYSTEM_PLACE_SERVICE),
+        _slow_system_place,
     )
-    hmi_command_client = peer_node.create_client(
-        SystemCommand,
-        _fr5_name(HMI_COMMAND_SERVICE),
-    )
+    hmi_place_client = peer_node.create_client(PlaceRequest, _fr5_name(HMI_PLACE_SERVICE))
 
-    hmi_executor = SingleThreadedExecutor()
+    hmi_executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
     hmi_executor.add_node(hmi_node)
-    hmi_thread = threading.Thread(target=hmi_executor.spin, daemon=True)
-    hmi_thread.start()
-
+    mock_executor = SingleThreadedExecutor()
+    mock_executor.add_node(mock_node)
     peer_executor = SingleThreadedExecutor()
-    peer_executor.add_node(mock_node)
     peer_executor.add_node(peer_node)
-    peer_thread = threading.Thread(target=peer_executor.spin, daemon=True)
-    peer_thread.start()
 
     try:
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if (
-                hmi_command_client.service_is_ready()
-                and hmi_node._system_command_client.service_is_ready()
-            ):
-                break
-            time.sleep(0.02)
+        with (
+            _spinning(hmi_executor, on_shutdown=hmi_node.request_shutdown),
+            _spinning(mock_executor),
+            _spinning(peer_executor),
+        ):
+            _wait_ready(hmi_place_client, hmi_node._system_place_client)
 
-        assert hmi_command_client.service_is_ready()
-        assert hmi_node._system_command_client.service_is_ready()
+            place_future = hmi_place_client.call_async(
+                PlaceRequest.Request(color='RED', marker_id=4)
+            )
+            assert place_entered.wait(timeout=2.0)
+            time.sleep(0.05)
 
-        rej_future = hmi_command_client.call_async(
-            SystemCommand.Request(cmd=SystemCommand.Request.STOP, param='')
-        )
-        rej_deadline = time.monotonic() + 3.0
-        while time.monotonic() < rej_deadline and not rej_future.done():
-            time.sleep(0.02)
-        assert rej_future.done()
-        rej_res = rej_future.result()
-        assert rej_res.accepted is False
-        assert rej_res.message == 'ALREADY_STOPPED'
+            t_shutdown = time.monotonic()
+            hmi_node.request_shutdown()
+            assert _wait_future(place_future, timeout_s=timeout_s / 2)
+            unblock_elapsed = time.monotonic() - t_shutdown
+            place_res = place_future.result()
 
-        mode['hang'] = True
-        timeout_future = hmi_command_client.call_async(
-            SystemCommand.Request(cmd=SystemCommand.Request.STOP, param='')
-        )
-        timeout_deadline = time.monotonic() + 3.0
-        while time.monotonic() < timeout_deadline and not timeout_future.done():
-            time.sleep(0.02)
-        assert timeout_future.done()
-        timeout_res = timeout_future.result()
-        assert timeout_res.accepted is False
-        assert timeout_res.message == ERR_SERVICE_TIMEOUT
+            assert unblock_elapsed < timeout_s / 2
+            assert place_res.accepted is False
+            assert place_res.message == ERR_SERVICE_FAILED
+            assert place_res.mission_id == 0
+            assert len(hmi_node._system_place_client._pending_requests) == 0
     finally:
-        if not hang_future.done():
-            hang_future.set_result(None)
-        if hang_entered.is_set():
-            hang_exited.wait(timeout=2.0)
-        hmi_node.cancel_pending_relays()
-        peer_executor.shutdown(timeout_sec=1.0)
-        hmi_executor.shutdown(timeout_sec=1.0)
-        peer_thread.join(timeout=2.0)
-        hmi_thread.join(timeout=2.0)
         peer_node.destroy_node()
         mock_node.destroy_node()
         hmi_node.destroy_node()
