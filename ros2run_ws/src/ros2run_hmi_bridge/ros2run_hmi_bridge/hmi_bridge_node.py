@@ -4,13 +4,14 @@
 # 스펙: §2(system/place 클라이언트), §3.1(관절 미러링), §3.2(배치 미러링), §5(PlaceRequest 중계)
 # 담당: Unity 담당 (본인)
 #
-# 구현 범위:
-#   - [완료/커밋 1] 1. 관절 미러링: /nonrt_state_data(deg) -> /fr5/hmi/joint_states(rad)
-#   - [완료/커밋 2] 2. 배치·상태 미러링: /fr5/perception/scene + /fr5/task/status
-#                        -> /fr5/hmi/scene, /fr5/system/status 내부 캐싱
-#   - [완료/현재 커밋] 3. Unity 명령 중계: /fr5/hmi/place(PlaceRequest) -> /fr5/system/place,
-#                        /fr5/hmi/command(SystemCommand) -> /fr5/system/command
-#   - [보류] 4. 하트비트 감시 및 그리퍼 상태 미러링: 이번 브랜치 범위에서 제외
+# 구현 범위 (기본 namespace='/fr5', 내부 통신은 상대 경로, 외부 /nonrt_state_data는 절대 경로):
+#   - [완료/커밋 1] 1. 관절 미러링: /nonrt_state_data(deg) -> hmi/joint_states(rad)
+#   - [완료/커밋 2] 2. 배치·상태 미러링: perception/scene + task/status
+#                        -> hmi/scene, system/status 내부 캐싱
+#   - [완료/커밋 3] 3. Unity 명령 중계: hmi/place(PlaceRequest) -> system/place,
+#                        hmi/command(SystemCommand) -> system/command
+#   - [완료/현재 커밋] 4. 전역 네임스페이스(/fr5) 지정 및 내부 상대 경로 통일
+#   - [보류] 5. 하트비트 감시 및 그리퍼 상태 미러링: 이번 브랜치 범위에서 제외
 
 import math
 import threading
@@ -39,18 +40,20 @@ from ros2run_interfaces.msg import (
 from ros2run_interfaces.srv import PlaceRequest, SystemCommand
 from sensor_msgs.msg import JointState
 
+DEFAULT_NAMESPACE = '/fr5'
+# 외부 Fairino 드라이버 토픽은 전역 루트에 고정 발행되므로 절대 경로를 유지한다.
 ROBOT_STATE_TOPIC = '/nonrt_state_data'
-JOINT_STATES_TOPIC = '/fr5/hmi/joint_states'
-PERCEPTION_SCENE_TOPIC = '/fr5/perception/scene'
-TASK_STATUS_TOPIC = '/fr5/task/status'
-SYSTEM_STATUS_TOPIC = '/fr5/system/status'
-HMI_SCENE_TOPIC = '/fr5/hmi/scene'
+JOINT_STATES_TOPIC = 'hmi/joint_states'
+PERCEPTION_SCENE_TOPIC = 'perception/scene'
+TASK_STATUS_TOPIC = 'task/status'
+SYSTEM_STATUS_TOPIC = 'system/status'
+HMI_SCENE_TOPIC = 'hmi/scene'
 SCENE_PUBLISH_PERIOD_S = 1.0
 
-HMI_PLACE_SERVICE = '/fr5/hmi/place'
-HMI_COMMAND_SERVICE = '/fr5/hmi/command'
-SYSTEM_PLACE_SERVICE = '/fr5/system/place'
-SYSTEM_COMMAND_SERVICE = '/fr5/system/command'
+HMI_PLACE_SERVICE = 'hmi/place'
+HMI_COMMAND_SERVICE = 'hmi/command'
+SYSTEM_PLACE_SERVICE = 'system/place'
+SYSTEM_COMMAND_SERVICE = 'system/command'
 SERVICE_TIMEOUT_S = 3.0
 
 ERR_SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
@@ -170,6 +173,7 @@ class HmiBridgeNode(Node):
                 f'service_timeout_s must be finite and > 0, got {service_timeout_s!r}'
             )
 
+        kwargs.setdefault('namespace', DEFAULT_NAMESPACE)
         super().__init__('hmi_bridge_node', **kwargs)
         self._link_lost_logged = False
         self._mission_id = 0
@@ -252,6 +256,13 @@ class HmiBridgeNode(Node):
         if self._system_status is None:
             return None
         return _copy_system_status(self._system_status)
+
+    def _resolved_name(self, name: str) -> str:
+        """Return the fully qualified ROS name for logging."""
+        if name.startswith('/'):
+            return name
+        ns = self.get_namespace().rstrip('/')
+        return f'{ns}/{name}' if ns else f'/{name}'
 
     def cancel_pending_relays(self) -> None:
         """Cancel any in-flight async service relays prior to executor shutdown."""
@@ -370,7 +381,7 @@ class HmiBridgeNode(Node):
         upstream_res, err = await self._call_service_with_timeout(
             self._system_place_client,
             upstream_req,
-            service_name=SYSTEM_PLACE_SERVICE,
+            service_name=self._resolved_name(SYSTEM_PLACE_SERVICE),
             timeout_s=self._service_timeout_s,
         )
         if err is not None or upstream_res is None:
@@ -409,7 +420,7 @@ class HmiBridgeNode(Node):
         upstream_res, err = await self._call_service_with_timeout(
             self._system_command_client,
             upstream_req,
-            service_name=SYSTEM_COMMAND_SERVICE,
+            service_name=self._resolved_name(SYSTEM_COMMAND_SERVICE),
             timeout_s=self._service_timeout_s,
         )
         if err is not None or upstream_res is None:
@@ -537,17 +548,19 @@ class HmiBridgeNode(Node):
         # 이를 무시해야 Unity가 마지막 관절 포즈를 유지한다.
         if int(getattr(msg, 'reconnect_flag', 0)) != 0:
             if not self._link_lost_logged:
+                joint_topic = self._resolved_name(JOINT_STATES_TOPIC)
                 self.get_logger().warning(
                     'FR5 /nonrt_state_data reconnect_flag != 0; '
-                    'pausing /fr5/hmi/joint_states publish'
+                    f'pausing {joint_topic} publish'
                 )
                 self._link_lost_logged = True
             return
 
         if self._link_lost_logged:
+            joint_topic = self._resolved_name(JOINT_STATES_TOPIC)
             self.get_logger().info(
                 'FR5 /nonrt_state_data recovered; '
-                'resuming /fr5/hmi/joint_states publish'
+                f'resuming {joint_topic} publish'
             )
             self._link_lost_logged = False
 

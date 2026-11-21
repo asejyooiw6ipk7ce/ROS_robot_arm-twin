@@ -30,6 +30,7 @@ from ros2run_interfaces.srv import PlaceRequest, SystemCommand
 from sensor_msgs.msg import JointState
 
 from ros2run_hmi_bridge.hmi_bridge_node import (
+    DEFAULT_NAMESPACE,
     ERR_SERVICE_TIMEOUT,
     ERR_SERVICE_UNAVAILABLE,
     ERR_UNSUPPORTED_COMMAND,
@@ -48,6 +49,11 @@ from ros2run_hmi_bridge.hmi_bridge_node import (
     SYSTEM_STATUS_TOPIC,
     TASK_STATUS_TOPIC,
 )
+
+
+def _fr5_name(relative_name: str) -> str:
+    """Resolve an internal relative topic/service name under DEFAULT_NAMESPACE."""
+    return f'{DEFAULT_NAMESPACE}/{relative_name}'
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -233,7 +239,7 @@ def test_ros_pubsub_mirrors_nonrt_state_to_hmi_joint_states():
     state_pub = peer_node.create_publisher(RobotNonrtState, ROBOT_STATE_TOPIC, 10)
     peer_node.create_subscription(
         JointState,
-        JOINT_STATES_TOPIC,
+        _fr5_name(JOINT_STATES_TOPIC),
         _on_joint_state,
         10,
     )
@@ -643,22 +649,22 @@ def test_ros_pubsub_merges_scene_and_caches_system_status():
     )
     perception_pub = peer_node.create_publisher(
         SceneState,
-        PERCEPTION_SCENE_TOPIC,
+        _fr5_name(PERCEPTION_SCENE_TOPIC),
         10,
     )
     task_pub = peer_node.create_publisher(
         TaskStatus,
-        TASK_STATUS_TOPIC,
+        _fr5_name(TASK_STATUS_TOPIC),
         LATCHED_QOS,
     )
     system_pub = peer_node.create_publisher(
         SystemStatus,
-        SYSTEM_STATUS_TOPIC,
+        _fr5_name(SYSTEM_STATUS_TOPIC),
         LATCHED_QOS,
     )
     peer_node.create_subscription(
         SceneState,
-        HMI_SCENE_TOPIC,
+        _fr5_name(HMI_SCENE_TOPIC),
         _on_hmi_scene,
         unity_sub_qos,
     )
@@ -768,12 +774,12 @@ def test_ros_scene_publishes_periodically_at_1hz():
 
     perception_pub = peer_node.create_publisher(
         SceneState,
-        PERCEPTION_SCENE_TOPIC,
+        _fr5_name(PERCEPTION_SCENE_TOPIC),
         10,
     )
     peer_node.create_subscription(
         SceneState,
-        HMI_SCENE_TOPIC,
+        _fr5_name(HMI_SCENE_TOPIC),
         _on_hmi_scene,
         LATCHED_QOS,
     )
@@ -839,17 +845,17 @@ def test_ros_hmi_scene_transient_local_delivers_to_late_subscriber():
 
     perception_pub = peer_node.create_publisher(
         SceneState,
-        PERCEPTION_SCENE_TOPIC,
+        _fr5_name(PERCEPTION_SCENE_TOPIC),
         10,
     )
     task_pub = peer_node.create_publisher(
         TaskStatus,
-        TASK_STATUS_TOPIC,
+        _fr5_name(TASK_STATUS_TOPIC),
         LATCHED_QOS,
     )
     peer_node.create_subscription(
         SceneState,
-        HMI_SCENE_TOPIC,
+        _fr5_name(HMI_SCENE_TOPIC),
         _on_initial,
         LATCHED_QOS,
     )
@@ -915,7 +921,7 @@ def test_ros_hmi_scene_transient_local_delivers_to_late_subscriber():
 
         late_node.create_subscription(
             SceneState,
-            HMI_SCENE_TOPIC,
+            _fr5_name(HMI_SCENE_TOPIC),
             _on_late,
             LATCHED_QOS,
         )
@@ -1040,10 +1046,13 @@ def test_ros_unity_place_relays_accept_and_reject_responses():
 
     peer_node.create_service(
         PlaceRequest,
-        SYSTEM_PLACE_SERVICE,
+        _fr5_name(SYSTEM_PLACE_SERVICE),
         _on_system_place,
     )
-    hmi_place_client = peer_node.create_client(PlaceRequest, HMI_PLACE_SERVICE)
+    hmi_place_client = peer_node.create_client(
+        PlaceRequest,
+        _fr5_name(HMI_PLACE_SERVICE),
+    )
 
     executor = SingleThreadedExecutor()
     executor.add_node(hmi_node)
@@ -1134,21 +1143,32 @@ def test_ros_unity_place_default_3s_timeout_does_not_block_executor_or_stop():
 
     mock_node.create_service(
         PlaceRequest,
-        SYSTEM_PLACE_SERVICE,
+        _fr5_name(SYSTEM_PLACE_SERVICE),
         _hung_system_place,
         callback_group=mock_group,
     )
     mock_node.create_service(
         SystemCommand,
-        SYSTEM_COMMAND_SERVICE,
+        _fr5_name(SYSTEM_COMMAND_SERVICE),
         _on_system_command,
         callback_group=mock_group,
     )
 
-    hmi_place_client = peer_node.create_client(PlaceRequest, HMI_PLACE_SERVICE)
-    hmi_command_client = peer_node.create_client(SystemCommand, HMI_COMMAND_SERVICE)
+    hmi_place_client = peer_node.create_client(
+        PlaceRequest,
+        _fr5_name(HMI_PLACE_SERVICE),
+    )
+    hmi_command_client = peer_node.create_client(
+        SystemCommand,
+        _fr5_name(HMI_COMMAND_SERVICE),
+    )
     state_pub = peer_node.create_publisher(RobotNonrtState, ROBOT_STATE_TOPIC, 10)
-    peer_node.create_subscription(JointState, JOINT_STATES_TOPIC, _on_joint_state, 10)
+    peer_node.create_subscription(
+        JointState,
+        _fr5_name(JOINT_STATES_TOPIC),
+        _on_joint_state,
+        10,
+    )
 
     hmi_executor = SingleThreadedExecutor()
     hmi_executor.add_node(hmi_node)
@@ -1255,11 +1275,14 @@ def test_ros_unity_command_stop_relays_rejection_and_handles_timeout():
 
     mock_node.create_service(
         SystemCommand,
-        SYSTEM_COMMAND_SERVICE,
+        _fr5_name(SYSTEM_COMMAND_SERVICE),
         _on_system_command,
         callback_group=mock_group,
     )
-    hmi_command_client = peer_node.create_client(SystemCommand, HMI_COMMAND_SERVICE)
+    hmi_command_client = peer_node.create_client(
+        SystemCommand,
+        _fr5_name(HMI_COMMAND_SERVICE),
+    )
 
     hmi_executor = SingleThreadedExecutor()
     hmi_executor.add_node(hmi_node)
@@ -1320,3 +1343,88 @@ def test_ros_unity_command_stop_relays_rejection_and_handles_timeout():
         peer_node.destroy_node()
         mock_node.destroy_node()
         hmi_node.destroy_node()
+
+
+def _wait_node_services(
+    node: Node,
+    expected_names: set[str],
+    timeout_s: float = 2.0,
+) -> dict[str, list[str]]:
+    """Poll ROS graph discovery until all expected services appear on node."""
+    deadline = time.monotonic() + timeout_s
+    services: dict[str, list[str]] = {}
+    while time.monotonic() < deadline:
+        try:
+            services = dict(
+                node.get_service_names_and_types_by_node(
+                    node.get_name(),
+                    node.get_namespace(),
+                )
+            )
+            if expected_names.issubset(services.keys()):
+                return services
+        except Exception:
+            pass
+        time.sleep(0.02)
+    return dict(
+        node.get_service_names_and_types_by_node(
+            node.get_name(),
+            node.get_namespace(),
+        )
+    )
+
+
+def test_default_namespace_resolves_internal_interfaces_under_fr5_and_keeps_driver_topic_global():
+    """Verify default namespace /fr5 prefixes internal topics/services but not driver topic."""
+    node = HmiBridgeNode(scene_publish_period_s=60.0)
+    try:
+        assert node.get_namespace() == '/fr5'
+        assert node.get_fully_qualified_name() == '/fr5/hmi_bridge_node'
+        assert node._joint_pub.topic_name == '/fr5/hmi/joint_states'
+        assert node._scene_pub.topic_name == '/fr5/hmi/scene'
+        assert node._robot_state_sub.topic_name == '/nonrt_state_data'
+        assert node._perception_scene_sub.topic_name == '/fr5/perception/scene'
+        assert node._task_status_sub.topic_name == '/fr5/task/status'
+        assert node._system_status_sub.topic_name == '/fr5/system/status'
+
+        services = _wait_node_services(
+            node,
+            {'/fr5/hmi/place', '/fr5/hmi/command'},
+        )
+        assert '/fr5/hmi/place' in services
+        assert '/fr5/hmi/command' in services
+    finally:
+        node.destroy_node()
+
+
+def test_custom_namespace_override_and_ros_args_remap_preserve_external_driver_topic():
+    """Verify namespace override and __ns remap move internal names without duplicating /fr5."""
+    node_custom = HmiBridgeNode(namespace='/fr5_alt', scene_publish_period_s=60.0)
+    node_remap = None
+    try:
+        assert node_custom.get_namespace() == '/fr5_alt'
+        assert node_custom._joint_pub.topic_name == '/fr5_alt/hmi/joint_states'
+        assert node_custom._scene_pub.topic_name == '/fr5_alt/hmi/scene'
+        assert node_custom._perception_scene_sub.topic_name == '/fr5_alt/perception/scene'
+        assert node_custom._task_status_sub.topic_name == '/fr5_alt/task/status'
+        assert node_custom._system_status_sub.topic_name == '/fr5_alt/system/status'
+        assert node_custom._robot_state_sub.topic_name == '/nonrt_state_data'
+
+        services = _wait_node_services(
+            node_custom,
+            {'/fr5_alt/hmi/place', '/fr5_alt/hmi/command'},
+        )
+        assert '/fr5_alt/hmi/place' in services
+        assert '/fr5_alt/hmi/command' in services
+
+        node_remap = HmiBridgeNode(
+            cli_args=['--ros-args', '-r', '__ns:=/fr5'],
+            scene_publish_period_s=60.0,
+        )
+        assert node_remap.get_namespace() == '/fr5'
+        assert node_remap._joint_pub.topic_name == '/fr5/hmi/joint_states'
+        assert node_remap._robot_state_sub.topic_name == '/nonrt_state_data'
+    finally:
+        if node_remap is not None:
+            node_remap.destroy_node()
+        node_custom.destroy_node()
