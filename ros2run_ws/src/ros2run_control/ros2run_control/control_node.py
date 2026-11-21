@@ -2,21 +2,18 @@
 
 # [모듈 개요]
 # 클래스 다이어그램의 ControlNode 구현체.
-# TaskManager가 호출하는 4개 서비스(/control/move_to, /control/gripper, /control/stop,
-# /control/recover)를 제공하고, 내부 부품인 MotionGuard·FairinoCommander·ArrivalWaiter를
-# 조합해 FR5 로봇 이동 및 그리퍼 동작을 수행한다.
+# 기본 namespace('/fr5') 아래 상대 경로 4개 서비스(control/move_to, control/gripper,
+# control/stop, control/recover -> /fr5/control/*)를 제공하고, 내부 부품인
+# MotionGuard·FairinoCommander·ArrivalWaiter를 조합해 FR5 로봇 이동 및 그리퍼 동작을 수행한다.
+# 외부 Fairino 드라이버 인터페이스(/fairino_remote_command_service, /nonrt_state_data)는
+# 전역 절대 경로를 유지한다.
 #   - 실행 모델: MoveTo/Gripper가 도착 대기(ArrivalWaiter.wait)로 블로킹되는 동안에도
 #     /nonrt_state_data 구독 콜백, Stop 서비스, RemoteCmdInterface 클라이언트 응답이
 #     막히지 않도록 MultiThreadedExecutor와 4개의 CallbackGroup으로 분리한다.
 #
-# [변경 2026-11-20] 서비스 이름을 스펙 이름 규칙에 맞춘다 (스펙 §1, §2)
-# 무엇이 바뀌었나: 스펙은 모든 서비스를 /fr5/<모듈>/<이름>으로 정했다. 지금 이 노드는 /control/* 를 쓴다.
-# 이 노드가 할 일:
-#   1. MOVE_TO_SRV, GRIPPER_SRV, STOP_SRV, RECOVER_SRV 상수를 각각
-#      /fr5/control/move_to, /fr5/control/gripper, /fr5/control/stop, /fr5/control/recover 로 바꾼다.
-# 완료 조건: `ros2 service list`에 /fr5/control/* 4개가 보인다.
-# 호출하는 쪽: task_manager (아직 구현 전)
-# 담당: 미정 (제어팀 영역으로 보이나 확인 필요)
+# [변경 2026-11-21] 전역 기본 네임스페이스(/fr5) 지정 및 내부 상대 경로 통일 (스펙 §1, §2)
+#   - DEFAULT_NAMESPACE = '/fr5' 기본 적용 + MOVE_TO_SRV/GRIPPER_SRV/STOP_SRV/RECOVER_SRV를
+#     상대 경로('control/*')로 선언해 /fr5/control/* 4개 서비스가 자동 노출되도록 변경.
 
 import math
 import time
@@ -49,13 +46,15 @@ from ros2run_control.interference import (
 )
 from ros2run_control.motion_guard import MotionGuard
 
+DEFAULT_NAMESPACE = '/fr5'
+# 외부 Fairino 드라이버 토픽·서비스는 전역 루트에 고정되므로 절대 경로를 유지한다.
 CMD_SERVICE = '/fairino_remote_command_service'
 STATE_TOPIC = '/nonrt_state_data'
 
-MOVE_TO_SRV = '/control/move_to'
-GRIPPER_SRV = '/control/gripper'
-STOP_SRV = '/control/stop'
-RECOVER_SRV = '/control/recover'
+MOVE_TO_SRV = 'control/move_to'
+GRIPPER_SRV = 'control/gripper'
+STOP_SRV = 'control/stop'
+RECOVER_SRV = 'control/recover'
 
 GRIPPER_ACT_WAIT_S = 1.0
 GRIPPER_DONE_TIMEOUT_S = 5.0
@@ -79,6 +78,7 @@ class ControlNode(Node):
 
     def __init__(self, *, auto_init: bool = True, **kwargs: Any) -> None:
         """Initialize ControlNode, parameters, components, and ROS interfaces."""
+        kwargs.setdefault('namespace', DEFAULT_NAMESPACE)
         super().__init__('control_node', **kwargs)
 
         # 안전 가드(z_min, xy_bounds)는 외부(safety.yaml)에서 반드시 주입되어야 한다
