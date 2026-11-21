@@ -19,6 +19,7 @@ from ros2run_interfaces.srv import Gripper, MoveTo, Recover, Stop
 from ros2run_control.control_node import (
     CMD_SERVICE,
     ControlNode,
+    DEFAULT_NAMESPACE,
     MOVE_TO_SRV,
     STATE_TOPIC,
     STOP_SRV,
@@ -28,6 +29,12 @@ from ros2run_control.interference import (
     REASON_LINK_LOST,
     REASON_MANUAL_MODE,
 )
+
+
+def _fr5_name(relative_name: str) -> str:
+    """Resolve an internal relative service name under DEFAULT_NAMESPACE."""
+    # 루트 네임스페이스의 테스트 호출 노드가 /fr5/control/* 전체 이름에 접근하도록 조합한다.
+    return f'{DEFAULT_NAMESPACE}/{relative_name}'
 
 
 class FakeCmdClient:
@@ -766,7 +773,7 @@ def test_executor_auto_init_completes_before_services_ready():
     """Verify MultiThreadedExecutor runs auto_init before exposing services."""
     fake_fr5 = _FakeFR5Node('fake_fr5_init_test')
     caller_node = Node('test_caller_init')
-    move_client = caller_node.create_client(MoveTo, MOVE_TO_SRV)
+    move_client = caller_node.create_client(MoveTo, _fr5_name(MOVE_TO_SRV))
 
     fr5_executor = MultiThreadedExecutor(num_threads=2)
     fr5_executor.add_node(fake_fr5)
@@ -807,8 +814,8 @@ def test_executor_move_to_arrival_and_concurrent_stop():
     """Verify real-executor MoveTo arrival and concurrent Stop interruption."""
     fake_fr5 = _FakeFR5Node('fake_fr5_motion_test')
     caller_node = Node('test_caller_motion')
-    move_client = caller_node.create_client(MoveTo, MOVE_TO_SRV)
-    stop_client = caller_node.create_client(Stop, STOP_SRV)
+    move_client = caller_node.create_client(MoveTo, _fr5_name(MOVE_TO_SRV))
+    stop_client = caller_node.create_client(Stop, _fr5_name(STOP_SRV))
 
     fr5_executor = MultiThreadedExecutor(num_threads=2)
     fr5_executor.add_node(fake_fr5)
@@ -1164,7 +1171,7 @@ def test_move_to_interference_stop_failure_does_not_delay_return(stop_outcome):
 
 @pytest.mark.parametrize('race_stage', ['in_wait', 'during_stop_send'])
 def test_move_to_stop_takes_precedence_over_concurrent_interference(race_stage):
-    """Verify STOPPED wins if /control/stop arrives alongside external interference."""
+    """Verify STOPPED wins if /fr5/control/stop arrives alongside external interference."""
     node, _ = _make_node()
     raced = {'done': False}
 
@@ -1387,3 +1394,136 @@ def test_recover_skips_gripper_reactivation_when_already_activated(monkeypatch):
         assert any('skipping ActGripper' in msg for msg in spy.infos)
     finally:
         node.destroy_node()
+
+
+def _wait_node_services(
+    node: Node,
+    expected_names: set[str],
+    timeout_s: float = 2.0,
+) -> dict[str, list[str]]:
+    """Poll ROS graph discovery until expected service names appear on node."""
+    # 노드 생성 직후 DDS 그래프 캐시에 서비스가 반영될 때까지 짧게 폴링한다.
+    deadline = time.monotonic() + timeout_s
+    services: dict[str, list[str]] = {}
+    while time.monotonic() < deadline:
+        try:
+            services = dict(
+                node.get_service_names_and_types_by_node(
+                    node.get_name(),
+                    node.get_namespace(),
+                )
+            )
+            if expected_names.issubset(services.keys()):
+                return services
+        except Exception:
+            pass
+        time.sleep(0.02)
+    return dict(
+        node.get_service_names_and_types_by_node(
+            node.get_name(),
+            node.get_namespace(),
+        )
+    )
+
+
+def _wait_node_clients(
+    node: Node,
+    expected_names: set[str],
+    timeout_s: float = 2.0,
+) -> dict[str, list[str]]:
+    """Poll ROS graph discovery until expected service client names appear on node."""
+    # 외부 드라이버 클라이언트가 노드 네임스페이스와 무관하게 루트에 남는지 확인하기 위해 조회.
+    deadline = time.monotonic() + timeout_s
+    clients: dict[str, list[str]] = {}
+    while time.monotonic() < deadline:
+        try:
+            clients = dict(
+                node.get_client_names_and_types_by_node(
+                    node.get_name(),
+                    node.get_namespace(),
+                )
+            )
+            if expected_names.issubset(clients.keys()):
+                return clients
+        except Exception:
+            pass
+        time.sleep(0.02)
+    return dict(
+        node.get_client_names_and_types_by_node(
+            node.get_name(),
+            node.get_namespace(),
+        )
+    )
+
+
+def test_default_namespace_resolves_control_services_under_fr5():
+    """Verify default namespace /fr5 exposes /fr5/control/* and keeps FR5 driver global."""
+    # 목적: 기본 실행 시 4개 제어 서비스는 /fr5/control/* 로, 드라이버 통신은 루트로 유지 확인.
+    node = ControlNode(
+        auto_init=False,
+        parameter_overrides=list(_TEST_GUARD_OVERRIDES),
+    )
+    try:
+        assert node.get_namespace() == '/fr5'
+        assert node.get_fully_qualified_name() == '/fr5/control_node'
+        assert '/nonrt_state_data' in [sub.topic_name for sub in node.subscriptions]
+
+        expected_services = {
+            '/fr5/control/move_to',
+            '/fr5/control/gripper',
+            '/fr5/control/stop',
+            '/fr5/control/recover',
+        }
+        services = _wait_node_services(node, expected_services)
+        assert expected_services.issubset(services.keys())
+
+        clients = _wait_node_clients(node, {'/fairino_remote_command_service'})
+        assert '/fairino_remote_command_service' in clients
+    finally:
+        node.destroy_node()
+
+
+def test_custom_namespace_override_and_ros_args_remap_preserve_external_driver_interfaces():
+    """Verify namespace override and __ns remap move /control/* without driver names."""
+    # 목적: 커스텀 네임스페이스(/fr5_alt) 및 __ns:=/fr5 리매핑 시에도
+    # 내부 서비스만 네임스페이스를 따르고 외부 드라이버 토픽·서비스는 전역으로 유지됨을 검증.
+    node_custom = ControlNode(
+        auto_init=False,
+        namespace='/fr5_alt',
+        parameter_overrides=list(_TEST_GUARD_OVERRIDES),
+    )
+    node_remap = None
+    try:
+        assert node_custom.get_namespace() == '/fr5_alt'
+        assert '/nonrt_state_data' in [
+            sub.topic_name for sub in node_custom.subscriptions
+        ]
+
+        expected_custom = {
+            '/fr5_alt/control/move_to',
+            '/fr5_alt/control/gripper',
+            '/fr5_alt/control/stop',
+            '/fr5_alt/control/recover',
+        }
+        services = _wait_node_services(node_custom, expected_custom)
+        assert expected_custom.issubset(services.keys())
+
+        clients = _wait_node_clients(node_custom, {'/fairino_remote_command_service'})
+        assert '/fairino_remote_command_service' in clients
+
+        # launch/CLI에서 __ns:=/fr5가 중복 전달되어도 /fr5/fr5로 중첩되지 않는지 확인.
+        node_remap = ControlNode(
+            auto_init=False,
+            cli_args=['--ros-args', '-r', '__ns:=/fr5'],
+            parameter_overrides=list(_TEST_GUARD_OVERRIDES),
+        )
+        assert node_remap.get_namespace() == '/fr5'
+        assert '/nonrt_state_data' in [
+            sub.topic_name for sub in node_remap.subscriptions
+        ]
+        remap_services = _wait_node_services(node_remap, {'/fr5/control/move_to'})
+        assert '/fr5/control/move_to' in remap_services
+    finally:
+        if node_remap is not None:
+            node_remap.destroy_node()
+        node_custom.destroy_node()

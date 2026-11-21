@@ -13,8 +13,8 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='TODO',
-    maintainer_email='TODO@TODO',
+    maintainer='changmin',
+    maintainer_email='changminc@gmail.com',
     description='Unity와 로봇 시스템 사이의 중계 노드 (골격)',
     license='TODO: License declaration',
     extras_require={
