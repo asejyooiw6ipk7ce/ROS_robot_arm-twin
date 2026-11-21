@@ -1,0 +1,209 @@
+"""Validated configuration dataclass for task_manager mission execution."""
+
+# [모듈 개요]
+# task_manager 실행기가 사용하는 설정값 묶음(TaskConfig)과 생성 시 검증·dict 변환을 제공한다.
+#   - 기본값을 코드에 하드코딩하지 않고, task.yaml 및 bringup 설정(poses, pallets)에서
+#     모아 주입한다.
+#   - MotionGuard와 동일하게 비유한 값(NaN/inf)이나 범위 위반 시 ValueError를 발생시킨다.
+#   - TASK_YAML_KEYS는 config/task.yaml과 키 집합을 일치시키기 위한 참조 상수다.
+
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+import math
+from numbers import Real
+from typing import Any
+
+from ros2run_task_manager.task_types import Pose
+
+TASK_YAML_KEYS = frozenset({
+    'travel_z',
+    'grasp_depth',
+    'release_clearance',
+    'rz_offset',
+    'min_confidence',
+    'speed_j',
+    'speed_l',
+    'speed_home',
+    'timeout_j_s',
+    'timeout_l_s',
+    'timeout_home_s',
+    'open_settle_s',
+    'abort_wait_s',
+})
+
+
+def _require_finite_float(value: Any, name: str) -> float:
+    """Validate that value is a finite non-boolean real number and return float."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f'{name} must be a finite number, got {value!r}')
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f'{name} must be finite, got {value!r}')
+    return num
+
+
+def _validate_pose(value: Any, name: str) -> Pose:
+    """Validate Pose instance and normalize its coordinates to finite floats."""
+    if not isinstance(value, Pose):
+        raise ValueError(f'{name} must be a Pose instance, got {value!r}')
+    return Pose(
+        x=_require_finite_float(value.x, f'{name}.x'),
+        y=_require_finite_float(value.y, f'{name}.y'),
+        z=_require_finite_float(value.z, f'{name}.z'),
+        rz=_require_finite_float(value.rz, f'{name}.rz'),
+    )
+
+
+def _validate_offset(value: Any) -> tuple[float, float]:
+    """Validate 2D place_offset and return (dx, dy) as finite floats."""
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        raise ValueError(
+            f'place_offset must be a 2-element sequence, got {value!r}'
+        )
+    return (
+        _require_finite_float(value[0], 'place_offset[0]'),
+        _require_finite_float(value[1], 'place_offset[1]'),
+    )
+
+
+def _parse_pose(raw: Any, name: str) -> Pose:
+    """Convert a Pose or {x, y, z, rz} mapping into a Pose."""
+    if isinstance(raw, Pose):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise ValueError(f'{name} must be a mapping or Pose, got {raw!r}')
+    expected = {'x', 'y', 'z', 'rz'}
+    provided = set(raw.keys())
+    if provided != expected:
+        raise ValueError(
+            f'{name} must have exact keys {sorted(expected)}, got {sorted(provided)}'
+        )
+    return Pose(
+        x=_require_finite_float(raw['x'], f'{name}.x'),
+        y=_require_finite_float(raw['y'], f'{name}.y'),
+        z=_require_finite_float(raw['z'], f'{name}.z'),
+        rz=_require_finite_float(raw['rz'], f'{name}.rz'),
+    )
+
+
+@dataclass(frozen=True)
+class TaskConfig:
+    """Immutable and validated configuration for MissionRunner."""
+
+    home: Pose
+    observe_pick: Pose
+    observe_place: Pose
+    travel_z: float
+    grasp_depth: float
+    block_height: float
+    release_clearance: float
+    place_offset: tuple[float, float]
+    rz_offset: float
+    min_confidence: float
+    speed_j: float
+    speed_l: float
+    speed_home: float
+    timeout_j_s: float
+    timeout_l_s: float
+    timeout_home_s: float
+    open_settle_s: float
+    abort_wait_s: float
+
+    def __post_init__(self) -> None:
+        """Validate all configuration fields and normalize numeric types."""
+        object.__setattr__(self, 'home', _validate_pose(self.home, 'home'))
+        object.__setattr__(
+            self,
+            'observe_pick',
+            _validate_pose(self.observe_pick, 'observe_pick'),
+        )
+        object.__setattr__(
+            self,
+            'observe_place',
+            _validate_pose(self.observe_place, 'observe_place'),
+        )
+        object.__setattr__(
+            self, 'place_offset', _validate_offset(self.place_offset)
+        )
+
+        scalar_names = (
+            'travel_z',
+            'grasp_depth',
+            'block_height',
+            'release_clearance',
+            'rz_offset',
+            'min_confidence',
+            'speed_j',
+            'speed_l',
+            'speed_home',
+            'timeout_j_s',
+            'timeout_l_s',
+            'timeout_home_s',
+            'open_settle_s',
+            'abort_wait_s',
+        )
+        for name in scalar_names:
+            val = _require_finite_float(getattr(self, name), name)
+            object.__setattr__(self, name, val)
+
+        if self.grasp_depth <= 0.0:
+            raise ValueError(
+                f'grasp_depth must be > 0, got {self.grasp_depth!r}'
+            )
+        if self.block_height <= 0.0:
+            raise ValueError(
+                f'block_height must be > 0, got {self.block_height!r}'
+            )
+        if self.release_clearance < 0.0:
+            raise ValueError(
+                f'release_clearance must be >= 0, got {self.release_clearance!r}'
+            )
+        if not 0.0 <= self.min_confidence <= 1.0:
+            raise ValueError(
+                f'min_confidence must be in [0, 1], got {self.min_confidence!r}'
+            )
+
+        for speed_name in ('speed_j', 'speed_l', 'speed_home'):
+            speed_val = getattr(self, speed_name)
+            if not 1.0 <= speed_val <= 100.0:
+                raise ValueError(
+                    f'{speed_name} must be in [1, 100], got {speed_val!r}'
+                )
+
+        positive_wait_names = (
+            'timeout_j_s',
+            'timeout_l_s',
+            'timeout_home_s',
+            'open_settle_s',
+            'abort_wait_s',
+        )
+        for wait_name in positive_wait_names:
+            wait_val = getattr(self, wait_name)
+            if wait_val <= 0.0:
+                raise ValueError(
+                    f'{wait_name} must be > 0, got {wait_val!r}'
+                )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'TaskConfig':
+        """Build a TaskConfig from a flat dictionary of parameter values."""
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f'TaskConfig data must be a mapping, got {type(data).__name__}'
+            )
+
+        expected_keys = {f.name for f in fields(cls)}
+        provided_keys = set(data.keys())
+        missing = expected_keys - provided_keys
+        unknown = provided_keys - expected_keys
+        if missing or unknown:
+            raise ValueError(
+                f'TaskConfig keys mismatch: missing={sorted(missing)}, '
+                f'unknown={sorted(unknown)}'
+            )
+
+        kwargs: dict[str, Any] = dict(data)
+        for pose_key in ('home', 'observe_pick', 'observe_place'):
+            kwargs[pose_key] = _parse_pose(data[pose_key], pose_key)
+
+        return cls(**kwargs)
