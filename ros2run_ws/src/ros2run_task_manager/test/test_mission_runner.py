@@ -1,0 +1,846 @@
+"""Unit tests for MissionRunner PLACE_ONE execution and result classification."""
+
+import threading
+
+import pytest
+
+from fakes import FakeControl, FakePerception
+
+from ros2run_task_manager.mission_runner import (
+    CallClassification,
+    CallStatus,
+    classify_detect_result,
+    classify_gripper_result,
+    classify_move_result,
+    classify_recover_result,
+    MissionRunner,
+)
+from ros2run_task_manager.pick_place_poses import grasp_poses, place_poses
+from ros2run_task_manager.task_config import TaskConfig
+from ros2run_task_manager.task_constants import (
+    Event,
+    GripperCmd,
+    GripState,
+    MoveMode,
+    REASON_ABORT_TIMEOUT,
+    REASON_DETECT_FAILED,
+    REASON_GRIP_EMPTY,
+    REASON_GRIPPER_FAILED,
+    REASON_MOVE_FAILED,
+    REASON_MOVE_REJECTED,
+    REASON_MOVE_TIMEOUT,
+    REASON_RECOVER_FAILED,
+    REASON_SAFE_FINISH_FAILED,
+    REASON_UNKNOWN_COLOR,
+    REASON_UNKNOWN_MARKER,
+    ResultCode,
+    Scene,
+    Step,
+)
+from ros2run_task_manager.task_types import (
+    Block,
+    DetectResult,
+    GripResult,
+    Marker,
+    MissionOutcome,
+    MoveResult,
+    Pose,
+)
+
+
+def _make_config(**overrides) -> TaskConfig:
+    params = {
+        'home': Pose(0.0, -400.0, 300.0, 0.0),
+        'observe_pick': Pose(-200.0, -250.0, 250.0, 0.0),
+        'observe_place': Pose(200.0, -250.0, 250.0, 0.0),
+        'travel_z': 100.0,
+        'grasp_depth': 10.0,
+        'block_height': 25.0,
+        'release_clearance': 2.0,
+        'place_offset': (40.0, 0.0),
+        'rz_offset': 0.0,
+        'min_confidence': 0.5,
+        'speed_j': 30.0,
+        'speed_l': 25.0,
+        'speed_home': 10.0,
+        'timeout_j_s': 65.0,
+        'timeout_l_s': 60.0,
+        'timeout_home_s': 70.0,
+        'open_settle_s': 1.0,
+        'abort_wait_s': 0.5,
+    }
+    params.update(overrides)
+    return TaskConfig(**params)
+
+
+def _default_block(
+    *,
+    color: str = 'RED',
+    confidence: float = 0.9,
+) -> Block:
+    return Block(
+        color=color,
+        x=-300.0,
+        y=-220.0,
+        z=5.0,
+        theta=15.0,
+        confidence=confidence,
+    )
+
+
+def _default_marker(*, marker_id: int = 3) -> Marker:
+    return Marker(
+        color='RED',
+        marker_id=marker_id,
+        x=250.0,
+        y=-200.0,
+        z=-24.5,
+        theta=90.0,
+    )
+
+
+def _default_perception() -> FakePerception:
+    return FakePerception(
+        pallet=DetectResult(
+            success=True,
+            pallets=(
+                _default_marker(marker_id=1),
+                _default_marker(marker_id=3),
+            ),
+        ),
+        pick=DetectResult(
+            success=True,
+            blocks=(
+                Block('BLUE', -250.0, -200.0, 5.0, 0.0, 0.99),
+                Block('RED', -310.0, -210.0, 5.0, 10.0, 0.7),
+                _default_block(color='RED', confidence=0.9),
+            ),
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure result classifiers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    'result, stop_requested, expected',
+    [
+        (
+            MoveResult(ResultCode.OK),
+            False,
+            CallClassification(CallStatus.OK),
+        ),
+        (
+            MoveResult(ResultCode.OK, 'done'),
+            True,
+            CallClassification(CallStatus.STOPPED, '', 'done'),
+        ),
+        (
+            MoveResult(ResultCode.STOPPED, 'stopped'),
+            False,
+            CallClassification(CallStatus.STOPPED, '', 'stopped'),
+        ),
+        (
+            MoveResult(ResultCode.FAILED, 'ESTOP'),
+            True,
+            CallClassification(CallStatus.INTERFERENCE, 'ESTOP', 'ESTOP'),
+        ),
+        (
+            MoveResult(ResultCode.FAILED, 'MANUAL_MODE'),
+            False,
+            CallClassification(
+                CallStatus.INTERFERENCE, 'MANUAL_MODE', 'MANUAL_MODE'
+            ),
+        ),
+        (
+            MoveResult(ResultCode.FAILED, 'LINK_LOST'),
+            False,
+            CallClassification(
+                CallStatus.INTERFERENCE, 'LINK_LOST', 'LINK_LOST'
+            ),
+        ),
+        (
+            MoveResult(ResultCode.REJECTED, 'out of bounds'),
+            False,
+            CallClassification(
+                CallStatus.FAILED, REASON_MOVE_REJECTED, 'out of bounds'
+            ),
+        ),
+        (
+            MoveResult(ResultCode.TIMEOUT, 'timed out'),
+            False,
+            CallClassification(
+                CallStatus.FAILED, REASON_MOVE_TIMEOUT, 'timed out'
+            ),
+        ),
+        (
+            MoveResult(ResultCode.FAILED, 'driver err'),
+            False,
+            CallClassification(
+                CallStatus.FAILED, REASON_MOVE_FAILED, 'driver err'
+            ),
+        ),
+    ],
+)
+def test_classify_move_result(result, stop_requested, expected):
+    """Verify classify_move_result maps all MoveResult codes and stop flags."""
+    assert (
+        classify_move_result(result, stop_requested=stop_requested) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    'cmd, result, stop_requested, expected',
+    [
+        (
+            GripperCmd.OPEN,
+            GripResult(ResultCode.OK, GripState.OPEN),
+            False,
+            CallClassification(CallStatus.OK),
+        ),
+        (
+            GripperCmd.CLOSE,
+            GripResult(ResultCode.OK, GripState.HOLDING),
+            False,
+            CallClassification(CallStatus.OK),
+        ),
+        (
+            GripperCmd.CLOSE,
+            GripResult(ResultCode.OK, GripState.HOLDING),
+            True,
+            CallClassification(CallStatus.STOPPED),
+        ),
+        (
+            GripperCmd.CLOSE,
+            GripResult(ResultCode.OK, GripState.EMPTY, 'empty'),
+            False,
+            CallClassification(CallStatus.FAILED, REASON_GRIP_EMPTY, 'empty'),
+        ),
+        (
+            GripperCmd.OPEN,
+            GripResult(ResultCode.STOPPED, GripState.UNKNOWN, 'stop'),
+            False,
+            CallClassification(CallStatus.STOPPED, '', 'stop'),
+        ),
+        (
+            GripperCmd.OPEN,
+            GripResult(ResultCode.FAILED, GripState.UNKNOWN, 'ESTOP'),
+            True,
+            CallClassification(CallStatus.INTERFERENCE, 'ESTOP', 'ESTOP'),
+        ),
+        (
+            GripperCmd.OPEN,
+            GripResult(ResultCode.TIMEOUT, GripState.UNKNOWN, 'timeout'),
+            False,
+            CallClassification(
+                CallStatus.FAILED, REASON_GRIPPER_FAILED, 'timeout'
+            ),
+        ),
+    ],
+)
+def test_classify_gripper_result(cmd, result, stop_requested, expected):
+    """Verify classify_gripper_result handles CLOSE HOLDING check and failures."""
+    assert (
+        classify_gripper_result(cmd, result, stop_requested=stop_requested)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    'result, stop_requested, expected',
+    [
+        (
+            MoveResult(ResultCode.OK),
+            False,
+            CallClassification(CallStatus.OK),
+        ),
+        (
+            MoveResult(ResultCode.OK),
+            True,
+            CallClassification(CallStatus.STOPPED),
+        ),
+        (
+            MoveResult(ResultCode.STOPPED, 'stop'),
+            False,
+            CallClassification(CallStatus.STOPPED, '', 'stop'),
+        ),
+        (
+            MoveResult(ResultCode.FAILED, 'LINK_LOST'),
+            True,
+            CallClassification(
+                CallStatus.INTERFERENCE, 'LINK_LOST', 'LINK_LOST'
+            ),
+        ),
+        (
+            MoveResult(ResultCode.FAILED, 'fault'),
+            False,
+            CallClassification(
+                CallStatus.FAILED, REASON_RECOVER_FAILED, 'fault'
+            ),
+        ),
+    ],
+)
+def test_classify_recover_result(result, stop_requested, expected):
+    """Verify classify_recover_result classifies Recover outcomes properly."""
+    assert (
+        classify_recover_result(result, stop_requested=stop_requested)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    'result, stop_requested, expected',
+    [
+        (
+            DetectResult(success=True),
+            False,
+            CallClassification(CallStatus.OK),
+        ),
+        (
+            DetectResult(success=True),
+            True,
+            CallClassification(CallStatus.STOPPED),
+        ),
+        (
+            DetectResult(success=False, message='no cam'),
+            True,
+            CallClassification(
+                CallStatus.FAILED, REASON_DETECT_FAILED, 'no cam'
+            ),
+        ),
+    ],
+)
+def test_classify_detect_result(result, stop_requested, expected):
+    """Verify classify_detect_result handles success, failure, and stop flag."""
+    assert (
+        classify_detect_result(result, stop_requested=stop_requested)
+        == expected
+    )
+
+
+# ---------------------------------------------------------------------------
+# PLACE_ONE scenarios R1 ~ R13
+# ---------------------------------------------------------------------------
+
+
+def test_r1_place_one_success_exact_sequence_and_callbacks():
+    """R1: Verify normal PLACE_ONE call sequence, steps, on_placed, and DONE."""
+    cfg = _make_config()
+    control = FakeControl()
+    first_marker = Marker('RED', 3, 250.0, -200.0, -24.5, 90.0)
+    second_marker = Marker('RED', 3, 999.0, 999.0, 0.0, 0.0)
+    best_block = _default_block(color='RED', confidence=0.95)
+    perception = FakePerception(
+        pallet=DetectResult(success=True, pallets=(first_marker, second_marker)),
+        pick=DetectResult(
+            success=True,
+            blocks=(
+                Block('BLUE', -250.0, -200.0, 5.0, 0.0, 0.99),
+                Block('RED', -310.0, -210.0, 5.0, 10.0, 0.7),
+                best_block,
+            ),
+        ),
+    )
+
+    steps: list[Step] = []
+    placed: list[tuple[str, int]] = []
+    sleeps: list[float] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=steps.append,
+        on_placed=lambda c, m: placed.append((c, m)),
+        sleep=sleeps.append,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    pick_above, grasp = grasp_poses(best_block, cfg)
+    place_above, release = place_poses(first_marker, cfg)
+
+    assert outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert runner.grip_state == GripState.OPEN
+    assert runner.last_target == cfg.home
+    assert placed == [('RED', 3)]
+    assert sleeps == [cfg.open_settle_s, cfg.open_settle_s]
+    assert perception.calls == [Scene.PALLET, Scene.PICK]
+    assert steps == [
+        Step.OBSERVE,
+        Step.DETECT,
+        Step.OBSERVE,
+        Step.DETECT,
+        Step.APPROACH,
+        Step.GRASP,
+        Step.RETREAT,
+        Step.PLACE,
+        Step.VERIFY,
+        Step.RETURN_HOME,
+    ]
+    assert control.calls == [
+        ('move_to', cfg.observe_place, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', cfg.observe_pick, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', pick_above, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('gripper', GripperCmd.OPEN),
+        ('move_to', grasp, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('gripper', GripperCmd.CLOSE),
+        ('move_to', pick_above, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', place_above, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', release, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('gripper', GripperCmd.OPEN),
+        ('move_to', place_above, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
+
+
+def test_r2_unknown_marker_skips_pick_and_runs_safe_finish():
+    """R2: Verify missing marker skips PICK and gripper and runs SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    perception = FakePerception(
+        pallet=DetectResult(
+            success=True, pallets=(_default_marker(marker_id=1),)
+        ),
+        pick=DetectResult(success=True, blocks=(_default_block(),)),
+    )
+    steps: list[Step] = []
+    placed: list[tuple[str, int]] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=steps.append,
+        on_placed=lambda c, m: placed.append((c, m)),
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome.event == Event.FAILED
+    assert outcome.step == Step.DETECT
+    assert outcome.reason == REASON_UNKNOWN_MARKER
+    assert placed == []
+    assert perception.calls == [Scene.PALLET]
+    assert not any(call[0] == 'gripper' for call in control.calls)
+    assert steps == [Step.OBSERVE, Step.DETECT, Step.SAFE_FINISH]
+    rise = Pose(
+        cfg.observe_place.x,
+        cfg.observe_place.y,
+        cfg.travel_z,
+        cfg.observe_place.rz,
+    )
+    assert control.calls == [
+        ('move_to', cfg.observe_place, MoveMode.J, cfg.speed_j, cfg.timeout_j_s),
+        ('move_to', rise, MoveMode.L, cfg.speed_l, cfg.timeout_l_s),
+        ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
+    ]
+
+
+@pytest.mark.parametrize(
+    'blocks',
+    [
+        (Block('BLUE', -300.0, -220.0, 5.0, 0.0, 0.99),),
+        (Block('RED', -300.0, -220.0, 5.0, 0.0, 0.49),),
+    ],
+)
+def test_r3_unknown_color_or_low_confidence_runs_safe_finish(blocks):
+    """R3: Verify missing color or sub-threshold confidence fails with UNKNOWN_COLOR."""
+    cfg = _make_config(min_confidence=0.5)
+    control = FakeControl()
+    perception = FakePerception(
+        pallet=DetectResult(success=True, pallets=(_default_marker(marker_id=3),)),
+        pick=DetectResult(success=True, blocks=blocks),
+    )
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=steps.append,
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome.event == Event.FAILED
+    assert outcome.step == Step.DETECT
+    assert outcome.reason == REASON_UNKNOWN_COLOR
+    assert not any(call[0] == 'gripper' for call in control.calls)
+    assert steps == [
+        Step.OBSERVE,
+        Step.DETECT,
+        Step.OBSERVE,
+        Step.DETECT,
+        Step.SAFE_FINISH,
+    ]
+
+
+@pytest.mark.parametrize('failed_scene', [Scene.PALLET, Scene.PICK])
+def test_r4_detect_failure_returns_failed_detect_failed(failed_scene):
+    """R4: Verify Detect success=False fails with DETECT_FAILED after SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    perception = _default_perception()
+    perception.set_result(
+        failed_scene, DetectResult(success=False, message='camera offline')
+    )
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.DETECT, REASON_DETECT_FAILED, 'camera offline'
+    )
+
+
+def test_r5_grip_empty_runs_safe_finish_rising_from_grasp_pose():
+    """R5: Verify CLOSE returning EMPTY triggers SAFE_FINISH rise from grasp XY."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.queue_gripper_result(
+        GripperCmd.CLOSE,
+        GripResult(ResultCode.OK, GripState.EMPTY, 'no block'),
+    )
+    perception = _default_perception()
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=steps.append,
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    _, grasp = grasp_poses(_default_block(color='RED', confidence=0.9), cfg)
+    expected_rise = Pose(grasp.x, grasp.y, cfg.travel_z, grasp.rz)
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.GRASP, REASON_GRIP_EMPTY, 'no block'
+    )
+    assert runner.grip_state == GripState.EMPTY
+    assert steps[-1] == Step.SAFE_FINISH
+    assert control.calls[-2] == (
+        'move_to',
+        expected_rise,
+        MoveMode.L,
+        cfg.speed_l,
+        cfg.timeout_l_s,
+    )
+    assert control.calls[-1] == (
+        'move_to',
+        cfg.home,
+        MoveMode.J,
+        cfg.speed_home,
+        cfg.timeout_home_s,
+    )
+
+
+@pytest.mark.parametrize(
+    'code, message, expected_reason',
+    [
+        (ResultCode.REJECTED, 'out of bounds', REASON_MOVE_REJECTED),
+        (ResultCode.TIMEOUT, 'move timed out', REASON_MOVE_TIMEOUT),
+        (ResultCode.FAILED, 'driver error', REASON_MOVE_FAILED),
+    ],
+)
+def test_r6_approach_move_failures_map_to_expected_reasons(
+    code, message, expected_reason
+):
+    """R6: Verify APPROACH REJECTED, TIMEOUT, and non-interference FAILED reasons."""
+    cfg = _make_config()
+    control = FakeControl()
+    # move_to 인덱스: 0=observe_place, 1=observe_pick, 2=approach
+    control.set_move_result(2, MoveResult(code, message))
+    perception = _default_perception()
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.APPROACH, expected_reason, message
+    )
+
+
+@pytest.mark.parametrize('fail_move_idx', [3, 4])
+def test_r7_safe_finish_move_failure_returns_error(fail_move_idx):
+    """R7: Verify SAFE_FINISH MoveL or MoveJ failure returns ERROR/SAFE_FINISH_FAILED."""
+    cfg = _make_config()
+    control = FakeControl()
+    # 인덱스: 0=observe_place, 1=observe_pick, 2=approach(실패), 3=SF rise, 4=SF home
+    control.set_move_result(2, MoveResult(ResultCode.FAILED, 'approach err'))
+    control.set_move_result(fail_move_idx, MoveResult(ResultCode.TIMEOUT, 'sf fail'))
+    perception = _default_perception()
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.ERROR, Step.SAFE_FINISH, REASON_SAFE_FINISH_FAILED, 'sf fail'
+    )
+
+
+def test_r8_move_stopped_response_stops_immediately_without_safe_finish():
+    """R8: Verify STOPPED result halts mission immediately with no extra calls."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.set_move_result(2, MoveResult(ResultCode.STOPPED, 'stopped'))
+    perception = _default_perception()
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.STOPPED, Step.APPROACH, '', 'stopped'
+    )
+    assert len(control.calls) == 3
+
+
+def test_r9_stop_event_between_calls_prevents_next_port_call():
+    """R9: Verify setting stop Event prevents any subsequent port invocation."""
+    cfg = _make_config()
+    stop = threading.Event()
+    control = FakeControl()
+    # observe_pick 완료 직후 stop set -> 다음 detect(PICK) 호출 금지
+    control.set_move_hook(1, stop.set)
+    perception = _default_perception()
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_place_one('RED', 3, stop, threading.Event())
+
+    assert outcome == MissionOutcome(Event.STOPPED, Step.OBSERVE, '', '')
+    assert len(control.calls) == 2
+    assert perception.calls == [Scene.PALLET]
+
+
+def test_r9_stop_event_during_sleep_prevents_grasp_move():
+    """R9: Verify setting stop Event during open_settle sleep skips grasp MoveL."""
+    cfg = _make_config()
+    stop = threading.Event()
+    control = FakeControl()
+    perception = _default_perception()
+
+    def stop_during_sleep(_sec: float) -> None:
+        stop.set()
+
+    runner = MissionRunner(control, perception, cfg, sleep=stop_during_sleep)
+    outcome = runner.run_place_one('RED', 3, stop, threading.Event())
+
+    assert outcome == MissionOutcome(Event.STOPPED, Step.GRASP, '', '')
+    assert control.calls[-1] == ('gripper', GripperCmd.OPEN)
+    assert len(control.calls) == 4
+
+
+def test_r10_interference_with_abort_returns_stopped_with_reason():
+    """R10: Verify ESTOP interference + asynchronous ABORT ends with STOPPED('ESTOP')."""
+    cfg = _make_config(abort_wait_s=1.0)
+    stop = threading.Event()
+    abort = threading.Event()
+    control = FakeControl()
+    control.set_move_result(2, MoveResult(ResultCode.FAILED, 'ESTOP'))
+
+    def trigger_abort() -> None:
+        abort.set()
+        stop.set()
+
+    timer = threading.Timer(0.02, trigger_abort)
+
+    def schedule_abort() -> None:
+        timer.start()
+
+    control.set_move_hook(2, schedule_abort)
+    perception = _default_perception()
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    try:
+        outcome = runner.run_place_one('RED', 3, stop, abort)
+    finally:
+        timer.join(timeout=1.0)
+
+    assert outcome == MissionOutcome(
+        Event.STOPPED, Step.APPROACH, 'ESTOP', 'ESTOP'
+    )
+    assert len(control.calls) == 3
+
+
+def test_r11_interference_without_abort_times_out_to_error():
+    """R11: Verify interference without ABORT within abort_wait_s yields ABORT_TIMEOUT."""
+    cfg = _make_config(abort_wait_s=0.05)
+    control = FakeControl()
+    control.set_move_result(2, MoveResult(ResultCode.FAILED, 'LINK_LOST'))
+    perception = _default_perception()
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.ERROR, Step.APPROACH, REASON_ABORT_TIMEOUT, 'LINK_LOST'
+    )
+    assert len(control.calls) == 3
+
+
+def test_r12_return_home_failure_keeps_on_placed_and_runs_safe_finish():
+    """R12: Verify RETURN_HOME failure after placement preserves on_placed and runs SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    # 인덱스 8 = RETURN_HOME MoveJ
+    control.set_move_result(8, MoveResult(ResultCode.FAILED, 'home blocked'))
+    perception = _default_perception()
+    placed: list[tuple[str, int]] = []
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=steps.append,
+        on_placed=lambda c, m: placed.append((c, m)),
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.RETURN_HOME, REASON_MOVE_FAILED, 'home blocked'
+    )
+    assert placed == [('RED', 3)]
+    assert steps[-2:] == [Step.RETURN_HOME, Step.SAFE_FINISH]
+    rise = Pose(cfg.home.x, cfg.home.y, cfg.travel_z, cfg.home.rz)
+    assert control.calls[-2] == (
+        'move_to',
+        rise,
+        MoveMode.L,
+        cfg.speed_l,
+        cfg.timeout_l_s,
+    )
+    assert control.calls[-1] == (
+        'move_to',
+        cfg.home,
+        MoveMode.J,
+        cfg.speed_home,
+        cfg.timeout_home_s,
+    )
+
+
+def test_r13_safe_finish_while_holding_does_not_touch_gripper():
+    """R13: Verify SAFE_FINISH after HOLDING leaves gripper closed and preserves HOLDING."""
+    cfg = _make_config()
+    control = FakeControl()
+    # 인덱스: 0=obs_place, 1=obs_pick, 2=approach, 3=grasp MoveL, 4=retreat MoveL(실패)
+    control.set_move_result(4, MoveResult(ResultCode.TIMEOUT, 'retreat stall'))
+    perception = _default_perception()
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.RETREAT, REASON_MOVE_TIMEOUT, 'retreat stall'
+    )
+    assert runner.grip_state == GripState.HOLDING
+    # RETREAT 실패(index 4) 이후 SAFE_FINISH에서는 move_to만 2회 호출하고 gripper 호출은 없어야 한다
+    after_failure_calls = control.calls[7:]
+    assert [c[0] for c in after_failure_calls] == ['move_to', 'move_to']
+
+
+def test_verify_fails_when_open_leaves_non_open_grip_state():
+    """Verify VERIFY checks grip_state == OPEN after PLACE OPEN."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.queue_gripper_result(
+        GripperCmd.OPEN, GripResult(ResultCode.OK, GripState.OPEN)
+    )
+    control.queue_gripper_result(
+        GripperCmd.OPEN, GripResult(ResultCode.OK, GripState.HOLDING)
+    )
+    perception = _default_perception()
+    placed: list[tuple[str, int]] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_placed=lambda c, m: placed.append((c, m)),
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome.event == Event.FAILED
+    assert outcome.step == Step.VERIFY
+    assert outcome.reason == REASON_GRIPPER_FAILED
+    assert placed == []
+
+
+def test_safe_finish_interrupted_by_stop_and_interference():
+    """Verify SAFE_FINISH handles STOPPED and ESTOP+ABORT at Step.SAFE_FINISH."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.set_move_result(2, MoveResult(ResultCode.FAILED, 'approach err'))
+    control.set_move_result(3, MoveResult(ResultCode.STOPPED, 'user stop'))
+    runner = MissionRunner(
+        control, _default_perception(), cfg, sleep=lambda _s: None
+    )
+
+    stopped_outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+    assert stopped_outcome == MissionOutcome(
+        Event.STOPPED, Step.SAFE_FINISH, '', 'user stop'
+    )
+
+    control2 = FakeControl()
+    control2.set_move_result(2, MoveResult(ResultCode.FAILED, 'approach err'))
+    control2.set_move_result(4, MoveResult(ResultCode.FAILED, 'ESTOP'))
+    stop2 = threading.Event()
+    abort2 = threading.Event()
+    control2.set_move_hook(4, lambda: (abort2.set(), stop2.set()))
+    runner2 = MissionRunner(
+        control2, _default_perception(), cfg, sleep=lambda _s: None
+    )
+
+    interfered_outcome = runner2.run_place_one('RED', 3, stop2, abort2)
+    assert interfered_outcome == MissionOutcome(
+        Event.STOPPED, Step.SAFE_FINISH, 'ESTOP', 'ESTOP'
+    )
+
+
+def test_unexpected_port_exception_propagates():
+    """Verify MissionRunner does not swallow unexpected exceptions from ports."""
+
+    class BrokenControl(FakeControl):
+        """FakeControl subclass raising RuntimeError on move_to."""
+
+        def move_to(self, pose, mode, speed, timeout_s):
+            """Raise RuntimeError to simulate a port contract violation."""
+            raise RuntimeError('port bug')
+
+    runner = MissionRunner(
+        BrokenControl(), _default_perception(), _make_config()
+    )
+    with pytest.raises(RuntimeError, match='port bug'):
+        runner.run_place_one('RED', 3, threading.Event(), threading.Event())
