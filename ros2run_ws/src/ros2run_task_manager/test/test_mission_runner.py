@@ -29,6 +29,8 @@ from ros2run_task_manager.task_constants import (
     REASON_MOVE_FAILED,
     REASON_MOVE_REJECTED,
     REASON_MOVE_TIMEOUT,
+    REASON_NO_PALLET,
+    REASON_NO_PICKABLE_BLOCK,
     REASON_RECOVER_FAILED,
     REASON_SAFE_FINISH_FAILED,
     REASON_SLOTS_FULL,
@@ -1388,3 +1390,169 @@ def test_place_one_slots_full_fails_without_gripper():
     assert outcome.reason == REASON_SLOTS_FULL
     assert perception.calls == [Scene.PALLET]
     assert not any(call[0] == 'gripper' for call in control.calls)
+
+
+# ---------------------------------------------------------------------------
+# PALLETIZING scenarios P1 ~ P5
+# ---------------------------------------------------------------------------
+
+
+def test_p1_palletizing_places_each_color_at_slot_0_and_finishes():
+    """P1: 고정 장면에서 RED·BLUE 블록을 각 마커 slot 0에 놓고 DONE으로 종료한다."""
+    cfg = _make_config()
+    control = FakeControl()
+    red_marker = Marker('RED', 1, 400.0, 200.0, -24.5, 0.0)
+    blue_marker = Marker('BLUE', 2, 450.0, 250.0, -24.5, 90.0)
+    perception = FakePerception(
+        pallet=DetectResult(success=True, pallets=(red_marker, blue_marker)),
+        pick=DetectResult(
+            success=True,
+            blocks=(
+                Block('RED', 400.0, -250.0, 0.5, 10.0, 0.95),
+                Block('BLUE', 450.0, -200.0, 0.5, -30.0, 0.90),
+                Block('YELLOW', 350.0, -150.0, 0.5, 0.0, 0.40),
+            ),
+        ),
+    )
+    totals: list[int] = []
+    placed: list[tuple[str, int]] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_placed=lambda c, m: placed.append((c, m)),
+        on_total=totals.append,
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_palletizing(threading.Event(), threading.Event())
+
+    assert outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert totals == [2]
+    assert placed == [('RED', 1), ('BLUE', 2)]
+    assert perception.calls.count(Scene.PICK) == 2
+
+    moves = [call[1] for call in control.calls if call[0] == 'move_to']
+    _, expected_red_release = place_poses(red_marker, 0, cfg)
+    _, expected_blue_release = place_poses(blue_marker, 0, cfg)
+    assert moves[6] == expected_red_release
+    assert moves[13] == expected_blue_release
+
+
+def test_p2_palletizing_no_pallet_fails_without_pick_or_gripper():
+    """P2: 마커가 없으면 PICK 인식·그리퍼 호출 없이 FAILED/NO_PALLET이다."""
+    cfg = _make_config()
+    control = FakeControl()
+    perception = FakePerception(
+        pallet=DetectResult(success=True, pallets=()),
+        pick=DetectResult(success=True, blocks=(_default_block(),)),
+    )
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_palletizing(threading.Event(), threading.Event())
+
+    assert outcome.event == Event.FAILED
+    assert outcome.step == Step.DETECT
+    assert outcome.reason == REASON_NO_PALLET
+    assert perception.calls == [Scene.PALLET]
+    assert not any(call[0] == 'gripper' for call in control.calls)
+
+
+def test_p3_palletizing_no_pickable_block_fails():
+    """P3: 마커는 있지만 색에 맞는 옮길 블록이 없으면 FAILED/NO_PICKABLE_BLOCK이다."""
+    cfg = _make_config()
+    control = FakeControl()
+    perception = FakePerception(
+        pallet=DetectResult(
+            success=True, pallets=(_default_marker(marker_id=1),)
+        ),
+        pick=DetectResult(
+            success=True,
+            blocks=(Block('BLUE', -250.0, -200.0, 5.0, 0.0, 0.99),),
+        ),
+    )
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_palletizing(threading.Event(), threading.Event())
+
+    assert outcome.event == Event.FAILED
+    assert outcome.step == Step.DETECT
+    assert outcome.reason == REASON_NO_PICKABLE_BLOCK
+
+
+def test_p4_palletizing_grip_empty_retries_after_rise_and_finishes():
+    """P4: 첫 CLOSE가 EMPTY면 상승 MoveL 후 observe_pick으로 돌아가 재인식해 완료한다."""
+    cfg = _make_config(max_retries=1)
+    control = FakeControl()
+    control.queue_gripper_result(
+        GripperCmd.CLOSE,
+        GripResult(ResultCode.OK, GripState.EMPTY, 'empty'),
+    )
+    block = _default_block(color='RED', confidence=0.95)
+    marker = _default_marker(marker_id=1)
+    perception = FakePerception(
+        pallet=DetectResult(success=True, pallets=(marker,)),
+        pick=DetectResult(success=True, blocks=(block,)),
+    )
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    outcome = runner.run_palletizing(threading.Event(), threading.Event())
+
+    _, grasp = grasp_poses(block, cfg)
+    expected_rise = Pose(grasp.x, grasp.y, cfg.travel_z, grasp.rz)
+    assert outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert perception.calls.count(Scene.PICK) == 2
+
+    moves = [call for call in control.calls if call[0] == 'move_to']
+    # 0=obs_place, 1=obs_pick, 2=pick_above, 3=grasp(EMPTY), 4=상승 MoveL, 5=재시도 obs_pick
+    assert moves[4] == (
+        'move_to',
+        expected_rise,
+        MoveMode.L,
+        cfg.speed_l,
+        cfg.timeout_l_s,
+    )
+    assert moves[5] == (
+        'move_to',
+        cfg.observe_pick,
+        MoveMode.J,
+        cfg.speed_j,
+        cfg.timeout_j_s,
+    )
+
+
+def test_p5_palletizing_grip_empty_exhausts_retries_runs_safe_finish():
+    """P5: max_retries=1에서 CLOSE가 두 번 연속 EMPTY면 SAFE_FINISH 후 FAILED/GRIP_EMPTY이다."""
+    cfg = _make_config(max_retries=1)
+    control = FakeControl()
+    control.queue_gripper_result(
+        GripperCmd.CLOSE,
+        GripResult(ResultCode.OK, GripState.EMPTY, 'empty 1'),
+    )
+    control.queue_gripper_result(
+        GripperCmd.CLOSE,
+        GripResult(ResultCode.OK, GripState.EMPTY, 'empty 2'),
+    )
+    perception = FakePerception(
+        pallet=DetectResult(
+            success=True, pallets=(_default_marker(marker_id=1),)
+        ),
+        pick=DetectResult(
+            success=True, blocks=(_default_block(color='RED', confidence=0.95),)
+        ),
+    )
+    steps: list[Step] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_step=steps.append,
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_palletizing(threading.Event(), threading.Event())
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.GRASP, REASON_GRIP_EMPTY, 'empty 2'
+    )
+    assert steps[-1] == Step.SAFE_FINISH

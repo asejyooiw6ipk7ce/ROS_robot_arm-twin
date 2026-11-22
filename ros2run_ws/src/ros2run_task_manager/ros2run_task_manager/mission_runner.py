@@ -48,6 +48,8 @@ from ros2run_task_manager.task_constants import (
     REASON_MOVE_FAILED,
     REASON_MOVE_REJECTED,
     REASON_MOVE_TIMEOUT,
+    REASON_NO_PALLET,
+    REASON_NO_PICKABLE_BLOCK,
     REASON_RECOVER_FAILED,
     REASON_SAFE_FINISH_FAILED,
     REASON_SLOTS_FULL,
@@ -214,6 +216,80 @@ def _noop_placed(_color: str, _marker_id: int) -> None:
     """Ignore placement notifications when no callback is provided."""
 
 
+def _noop_total(_total: int) -> None:
+    """총 작업 수 콜백이 없을 때 전달값을 무시한다."""
+
+
+def _group_markers_by_color(
+    pallets: tuple[Marker, ...],
+) -> dict[str, list[Marker]]:
+    """
+    인식된 마커를 색상별로 묶고 같은 색상은 marker_id 오름차순으로 정렬한다.
+
+    무엇을/왜: PALLETIZING에서 색에 맞는 마커를 id 순서대로 앞에서부터 채우기 위함이다.
+    인자:
+        pallets: PALLET 인식 결과 마커 튜플.
+    반환:
+        색상 문자열을 키로 하고 marker_id 오름차순 마커 목록을 값으로 갖는 딕셔너리.
+    주의:
+        같은 marker_id가 중복으로 들어오면 첫 번째 항목만 사용한다.
+    """
+    seen_ids: set[int] = set()
+    by_color: dict[str, list[Marker]] = {}
+    for marker in pallets:
+        if marker.marker_id in seen_ids:
+            continue
+        seen_ids.add(marker.marker_id)
+        by_color.setdefault(marker.color, []).append(marker)
+    for markers in by_color.values():
+        markers.sort(key=lambda marker: marker.marker_id)
+    return by_color
+
+
+def _first_free_marker_slot(
+    markers: list[Marker],
+    ledger: SlotLedger,
+) -> Optional[tuple[Marker, int]]:
+    """마커 목록에서 빈 슬롯이 있는 첫 마커와 가장 낮은 빈 슬롯 번호를 반환한다."""
+    for marker in markers:
+        slot = ledger.next_free(marker.marker_id)
+        if slot is not None:
+            return (marker, slot)
+    return None
+
+
+def _plan_palletizing_counts(
+    candidates: list[Block],
+    markers_by_color: dict[str, list[Marker]],
+    ledger: SlotLedger,
+) -> tuple[int, dict[str, int]]:
+    """
+    첫 PICK 인식 결과를 바탕으로 색별 옮길 블록 수와 전체 total을 계산한다.
+
+    무엇을/왜: 각 색에 대해 후보 블록 수와 해당 색 마커들의 빈 슬롯 합 중 작은 값을
+    택해 합산한다.
+    인자:
+        candidates: 신뢰도·대상 마커 빈 슬롯 조건을 만족하는 후보 블록 목록.
+        markers_by_color: 색상별 마커 목록.
+        ledger: 마커별 빈 슬롯 조회용 장부.
+    반환:
+        (전체 total, 색별 남은 목표 개수 딕셔너리) 튜플.
+    """
+    block_counts: dict[str, int] = {}
+    for block in candidates:
+        block_counts[block.color] = block_counts.get(block.color, 0) + 1
+
+    remaining_by_color: dict[str, int] = {}
+    for color, count in block_counts.items():
+        free_slots = sum(
+            ledger.free_count(marker.marker_id)
+            for marker in markers_by_color[color]
+        )
+        remaining_by_color[color] = min(count, free_slots)
+
+    return (sum(remaining_by_color.values()), remaining_by_color)
+
+
 def _raise_if_not_ok(classification: CallClassification) -> None:
     """Translate non-OK call classification into internal control-flow exception."""
     if classification.status == CallStatus.OK:
@@ -250,7 +326,7 @@ def _find_best_block(
 
 
 class MissionRunner:
-    """Execute PLACE_ONE and HOME missions using injected control and perception ports."""
+    """주입된 control·perception 포트로 PALLETIZING·PLACE_ONE·HOME 미션을 실행한다."""
 
     def __init__(
         self,
@@ -260,6 +336,7 @@ class MissionRunner:
         *,
         on_step: Callable[[Step], None] = _noop_step,
         on_placed: Callable[[str, int], None] = _noop_placed,
+        on_total: Callable[[int], None] = _noop_total,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         """포트·설정·콜백·실행 상태를 초기화한다."""
@@ -268,6 +345,7 @@ class MissionRunner:
         self._cfg = cfg
         self._on_step = on_step
         self._on_placed = on_placed
+        self._on_total = on_total
         self._sleep = sleep
         self.grip_state: GripState = GripState.UNKNOWN
         self.last_target: Optional[Pose] = None
@@ -563,6 +641,142 @@ class MissionRunner:
             self._pick_and_place(block, marker, slot, stop)
 
             self._on_placed(color, marker_id)
+
+            self._set_step(Step.RETURN_HOME)
+            self._call_move(
+                cfg.home,
+                MoveMode.J,
+                cfg.speed_home,
+                cfg.timeout_home_s,
+                stop,
+            )
+        except _MissionStopped as exc:
+            return MissionOutcome(
+                Event.STOPPED, self._current_step, '', exc.detail
+            )
+        except _MissionInterference as exc:
+            return self._handle_interference(
+                self._current_step, exc.reason, abort
+            )
+        except _MissionFailed as exc:
+            return self._run_safe_finish(
+                self._current_step, exc.reason, exc.detail, stop, abort
+            )
+
+        return MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+
+    def run_palletizing(
+        self,
+        stop: threading.Event,
+        abort: threading.Event,
+    ) -> MissionOutcome:
+        """
+        집기 책상의 블록을 색에 맞는 놓기 마커 슬롯으로 전부 옮기는 PALLETIZING 미션을 실행한다.
+
+        무엇을/왜: 놓기 책상 마커를 인식하고 슬롯 장부를 비운 뒤, 첫 PICK 인식에서 계획한
+        total 개수만큼 신뢰도가 높은 블록부터 순서대로 옮긴 후 홈으로 복귀한다.
+        인자:
+            stop: 중단 요청 이벤트.
+            abort: 외부 간섭 시 즉시 종료 확인용 이벤트.
+        반환:
+            미션 최종 종료 결과(MissionOutcome).
+        주의:
+            GRASP 단계의 GRIP_EMPTY 실패만 max_retries까지 상승 후 재시도하며,
+            그 외 실패·STOPPED·외부 간섭은 즉시 SAFE_FINISH 또는 중단 흐름으로 넘어간다.
+        """
+        cfg = self._cfg
+        self._current_step = Step.NONE
+
+        try:
+            self._set_step(Step.OBSERVE)
+            self._call_move(
+                cfg.observe_place,
+                MoveMode.J,
+                cfg.speed_j,
+                cfg.timeout_j_s,
+                stop,
+            )
+
+            self._set_step(Step.DETECT)
+            pallet_res = self._call_detect(Scene.PALLET, stop)
+            if not pallet_res.pallets:
+                raise _MissionFailed(REASON_NO_PALLET, 'no pallet markers')
+
+            self.slot_ledger.reset()
+            markers_by_color = _group_markers_by_color(pallet_res.pallets)
+
+            total: Optional[int] = None
+            remaining_by_color: dict[str, int] = {}
+            placed = 0
+            retries = 0
+
+            # 비전이 매번 새로 인식하지만, 미션 중 블록이 추가되거나 고정 장면 Mock에서
+            # 같은 블록이 다시 잡혀도 처음 계획한 개수만큼만 옮기고 끝나도록 placed < total로 제한한다
+            while total is None or placed < total:
+                self._set_step(Step.OBSERVE)
+                self._call_move(
+                    cfg.observe_pick,
+                    MoveMode.J,
+                    cfg.speed_j,
+                    cfg.timeout_j_s,
+                    stop,
+                )
+
+                self._set_step(Step.DETECT)
+                pick_res = self._call_detect(Scene.PICK, stop)
+
+                candidates = [
+                    block for block in pick_res.blocks
+                    if block.confidence >= cfg.min_confidence
+                    and block.color in markers_by_color
+                    and _first_free_marker_slot(
+                        markers_by_color[block.color], self.slot_ledger
+                    ) is not None
+                    # 고정 장면 Mock에서도 색별 계획 수량만 옮기도록 남은 색 수량이 있는 블록만 고른다
+                    and (
+                        total is None
+                        or remaining_by_color.get(block.color, 0) > 0
+                    )
+                ]
+
+                if total is None:
+                    total, remaining_by_color = _plan_palletizing_counts(
+                        candidates, markers_by_color, self.slot_ledger
+                    )
+                    self._on_total(total)
+                    if total == 0:
+                        raise _MissionFailed(
+                            REASON_NO_PICKABLE_BLOCK, 'no pickable blocks'
+                        )
+
+                if not candidates:
+                    break
+
+                block = max(candidates, key=lambda item: item.confidence)
+                target = _first_free_marker_slot(
+                    markers_by_color[block.color], self.slot_ledger
+                )
+                assert target is not None
+                marker, slot = target
+
+                try:
+                    self._pick_and_place(block, marker, slot, stop)
+                except _MissionFailed as exc:
+                    if (
+                        self._current_step != Step.GRASP
+                        or exc.reason != REASON_GRIP_EMPTY
+                    ):
+                        raise
+                    retries += 1
+                    if retries > cfg.max_retries:
+                        raise
+                    # 관측 자세로 가는 MoveJ를 낮은 위치에서 시작하지 않도록 먼저 안전 높이로 상승한다
+                    self._move_above_last_target(stop)
+                    continue
+
+                self._on_placed(block.color, marker.marker_id)
+                placed += 1
+                remaining_by_color[block.color] -= 1
 
             self._set_step(Step.RETURN_HOME)
             self._call_move(

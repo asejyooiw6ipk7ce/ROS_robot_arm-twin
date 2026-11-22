@@ -568,16 +568,12 @@ def test_n5_start_task_while_busy_rejected():
 
 
 def test_n6_rejects_unimplemented_unknown_and_bad_param():
-    """Verify N6: PALLETIZING/MANUAL, invalid mission_type, and bad param are rejected."""
+    """Verify N6: MANUAL, invalid mission_type, and bad param are rejected."""
     with _running_task_node('n6') as (_node, _srv, _peer, col, start_cli, _ctrl):
-        for mtype in (
-            StartTask.Request.PALLETIZING,
-            StartTask.Request.MANUAL,
-        ):
-            res = _call_start(start_cli, mtype)
-            assert res.accepted is False
-            assert res.message == REJECT_NOT_IMPLEMENTED
-            assert res.mission_id == 0
+        res = _call_start(start_cli, StartTask.Request.MANUAL)
+        assert res.accepted is False
+        assert res.message == REJECT_NOT_IMPLEMENTED
+        assert res.mission_id == 0
 
         for bad_type in (0, 99):
             res = _call_start(start_cli, bad_type)
@@ -761,3 +757,54 @@ def test_n11_unexpected_runner_exception_publishes_internal_error_and_recovers()
         col.wait_for(
             lambda m: m.mission_id == 2 and m.event == TaskStatus.EV_DONE
         )
+
+
+def test_palletizing_accepted_updates_total_and_finishes_done():
+    """N1: grip OPEN 상태에서 PALLETIZING 수락 후 total이 0에서 계산값으로 갱신되고 EV_DONE으로 끝난다."""
+    with _running_task_node('pallet_n1') as (
+        _node,
+        servers,
+        _peer,
+        col,
+        start_cli,
+        _ctrl,
+    ):
+        assert _call_start(start_cli, StartTask.Request.HOME).accepted is True
+        col.wait_for(
+            lambda m: m.mission_id == 1 and m.event == TaskStatus.EV_DONE
+        )
+
+        servers.detect_pallet_markers = [
+            DetectedPallet(
+                color='RED', marker_id=1, x=400.0, y=200.0, z=-24.5, theta=0.0
+            ),
+            DetectedPallet(
+                color='BLUE', marker_id=2, x=450.0, y=250.0, z=-24.5, theta=90.0
+            ),
+        ]
+        servers.detect_pick_blocks = [
+            DetectedObject3D(
+                color='RED', x=400.0, y=-250.0, z=0.5, theta=10.0, confidence=0.95
+            ),
+            DetectedObject3D(
+                color='BLUE', x=450.0, y=-200.0, z=0.5, theta=-30.0, confidence=0.90
+            ),
+        ]
+
+        res = _call_start(start_cli, StartTask.Request.PALLETIZING)
+        assert res.accepted is True
+        assert res.mission_id == 2
+
+        done_msg = col.wait_for(
+            lambda m: m.mission_id == 2 and m.event == TaskStatus.EV_DONE,
+            timeout_s=6.0,
+        )
+        m2_totals = [
+            msg.total for msg in col.snapshot() if msg.mission_id == 2
+        ]
+        assert m2_totals[0] == 0
+        assert 2 in m2_totals
+        assert done_msg.total == 2
+        assert done_msg.placed_count == 2
+        assert list(done_msg.placed_colors) == ['RED', 'BLUE']
+        assert list(done_msg.placed_marker_ids) == [1, 2]

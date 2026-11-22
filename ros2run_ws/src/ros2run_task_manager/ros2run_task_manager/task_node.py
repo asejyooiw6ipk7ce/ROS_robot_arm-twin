@@ -150,6 +150,7 @@ class TaskManagerNode(Node):
             self._cfg,
             on_step=self._on_step,
             on_placed=self._on_placed,
+            on_total=self._on_total,
         )
 
         self._status_pub = self.create_publisher(
@@ -294,12 +295,19 @@ class TaskManagerNode(Node):
             msg = self._build_status_msg_locked()
         self._status_pub.publish(msg)
 
+    def _on_total(self, total: int) -> None:
+        """계획된 총 블록 수(total)를 갱신하고 TaskStatus를 즉시 발행한다."""
+        with self._state_lock:
+            self._total = int(total)
+            msg = self._build_status_msg_locked()
+        self._status_pub.publish(msg)
+
     def on_start_task(
         self,
         request: StartTask.Request,
         response: Optional[StartTask.Response] = None,
     ) -> StartTask.Response:
-        """Validate StartTask request, initialize mission state, and schedule execution."""
+        """작업 시작(StartTask) 요청의 미션 종류·그리퍼 상태·파라미터를 검사하고 실행을 예약한다."""
         if response is None:
             response = StartTask.Response()
 
@@ -321,13 +329,13 @@ class TaskManagerNode(Node):
                 response.mission_id = 0
                 return response
 
-            if mission_type in (MissionType.PALLETIZING, MissionType.MANUAL):
+            if mission_type == MissionType.MANUAL:
                 response.accepted = False
                 response.message = REJECT_NOT_IMPLEMENTED
                 response.mission_id = 0
                 return response
 
-            if mission_type == MissionType.PLACE_ONE:
+            if mission_type in (MissionType.PLACE_ONE, MissionType.PALLETIZING):
                 if self._runner.grip_state == GripState.HOLDING:
                     response.accepted = False
                     response.message = REJECT_GRIPPER_HOLDING
@@ -338,6 +346,8 @@ class TaskManagerNode(Node):
                     response.message = REJECT_GRIPPER_UNKNOWN
                     response.mission_id = 0
                     return response
+
+            if mission_type == MissionType.PLACE_ONE:
                 try:
                     parsed_param = parse_place_one_param(str(request.param))
                 except ValueError:
@@ -419,7 +429,7 @@ class TaskManagerNode(Node):
         stop_ev: threading.Event,
         abort_ev: threading.Event,
     ) -> None:
-        """Run the accepted mission on _mission_group and publish its terminal status."""
+        """수락된 미션을 _mission_group에서 실행하고 최종 TaskStatus를 발행한다."""
         try:
             if mission_type == MissionType.PLACE_ONE:
                 assert parsed_param is not None
@@ -427,6 +437,8 @@ class TaskManagerNode(Node):
                 outcome = self._runner.run_place_one(
                     color, marker_id, stop_ev, abort_ev
                 )
+            elif mission_type == MissionType.PALLETIZING:
+                outcome = self._runner.run_palletizing(stop_ev, abort_ev)
             else:
                 outcome = self._runner.run_home(stop_ev, abort_ev)
         except Exception as exc:
