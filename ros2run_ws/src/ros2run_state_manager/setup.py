@@ -10,12 +10,13 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name + '/config', ['config/state.yaml']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='TODO',
     maintainer_email='TODO@TODO',
-    description='시스템 상태 전이와 명령 가드를 관리하는 노드 (골격)',
+    description='시스템 상태 전이와 명령 가드를 관리하는 노드',
     license='TODO: License declaration',
     extras_require={
         'test': [

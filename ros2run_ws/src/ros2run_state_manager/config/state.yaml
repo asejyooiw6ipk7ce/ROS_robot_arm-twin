@@ -1,0 +1,10 @@
+# ros2run_state_manager 노드 파라미터 설정
+/**:
+  ros__parameters:
+    enable_robot_monitor: true
+    link_timeout_s: 2.0
+    startup_grace_s: 5.0        # [TBD] 실측 후 조정
+    start_task_timeout_s: 2.0
+    task_control_timeout_s: 1.0
+    tick_period_s: 0.1
+    status_period_s: 1.0
