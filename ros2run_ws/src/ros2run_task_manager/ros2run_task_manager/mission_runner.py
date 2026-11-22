@@ -33,6 +33,7 @@ import time
 from typing import Any, Optional
 
 from ros2run_task_manager.pick_place_poses import grasp_poses, place_poses
+from ros2run_task_manager.slot_ledger import SlotLedger
 from ros2run_task_manager.task_config import TaskConfig
 from ros2run_task_manager.task_constants import (
     Event,
@@ -49,6 +50,7 @@ from ros2run_task_manager.task_constants import (
     REASON_MOVE_TIMEOUT,
     REASON_RECOVER_FAILED,
     REASON_SAFE_FINISH_FAILED,
+    REASON_SLOTS_FULL,
     REASON_UNKNOWN_COLOR,
     REASON_UNKNOWN_MARKER,
     ResultCode,
@@ -260,7 +262,7 @@ class MissionRunner:
         on_placed: Callable[[str, int], None] = _noop_placed,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        """Initialize MissionRunner with ports, config, and callbacks."""
+        """포트·설정·콜백·실행 상태를 초기화한다."""
         self._control = control
         self._perception = perception
         self._cfg = cfg
@@ -269,6 +271,15 @@ class MissionRunner:
         self._sleep = sleep
         self.grip_state: GripState = GripState.UNKNOWN
         self.last_target: Optional[Pose] = None
+        # 마커별 점유 슬롯 기록 (grip_state·last_target처럼 미션 사이에 유지한다)
+        self.slot_ledger: SlotLedger = SlotLedger(4 * cfg.layers)
+        # 예외 발생 시 실패 단계 보고를 위해 현재 진행 단계를 보관한다
+        self._current_step: Step = Step.NONE
+
+    def _set_step(self, step: Step) -> None:
+        """현재 실행 단계를 기록하고 단계 변경 콜백을 호출한다."""
+        self._current_step = step
+        self._on_step(step)
 
     def _call_move(
         self,
@@ -403,6 +414,94 @@ class MissionRunner:
             Event.FAILED, failed_step, failed_reason, failed_detail
         )
 
+    def _pick_and_place(
+        self,
+        block: Block,
+        marker: Marker,
+        slot: int,
+        stop: threading.Event,
+    ) -> None:
+        """
+        블록 하나를 집어 지정된 마커의 슬롯에 놓는 공통 동작(APPROACH~VERIFY)을 수행한다.
+
+        무엇을/왜: PLACE_ONE과 PALLETIZING이 동일한 파지·적재·열림 확인 절차를 공유한다.
+        인자:
+            block: 집을 대상 블록.
+            marker: 놓을 대상 팔레트 마커.
+            slot: 마커 내부 슬롯 번호 (0 ~ 4 * layers - 1).
+            stop: 중단 요청 이벤트.
+        주의:
+            놓기 OPEN이 OK를 반환한 직후 슬롯 기록을 채운다. 이후 상승이나 RETURN_HOME이
+            실패해도 블록은 이미 해당 칸 위에 놓여 있기 때문이다.
+        """
+        cfg = self._cfg
+        pick_above, grasp = grasp_poses(block, cfg)
+        place_above, release = place_poses(marker, slot, cfg)
+
+        self._set_step(Step.APPROACH)
+        self._call_move(
+            pick_above,
+            MoveMode.J,
+            cfg.speed_j,
+            cfg.timeout_j_s,
+            stop,
+        )
+
+        self._set_step(Step.GRASP)
+        self._call_gripper(GripperCmd.OPEN, stop)
+        self._sleep(cfg.open_settle_s)
+        self._call_move(
+            grasp,
+            MoveMode.L,
+            cfg.speed_l,
+            cfg.timeout_l_s,
+            stop,
+        )
+        self._call_gripper(GripperCmd.CLOSE, stop)
+
+        self._set_step(Step.RETREAT)
+        self._call_move(
+            pick_above,
+            MoveMode.L,
+            cfg.speed_l,
+            cfg.timeout_l_s,
+            stop,
+        )
+
+        self._set_step(Step.PLACE)
+        self._call_move(
+            place_above,
+            MoveMode.J,
+            cfg.speed_j,
+            cfg.timeout_j_s,
+            stop,
+        )
+        self._call_move(
+            release,
+            MoveMode.L,
+            cfg.speed_l,
+            cfg.timeout_l_s,
+            stop,
+        )
+        self._call_gripper(GripperCmd.OPEN, stop)
+        # 이후 상승이나 RETURN_HOME이 실패해도 블록은 이미 이 칸에 있으므로 즉시 점유 기록한다
+        self.slot_ledger.mark_filled(marker.marker_id, slot)
+        self._sleep(cfg.open_settle_s)
+        self._call_move(
+            place_above,
+            MoveMode.L,
+            cfg.speed_l,
+            cfg.timeout_l_s,
+            stop,
+        )
+
+        self._set_step(Step.VERIFY)
+        if self.grip_state != GripState.OPEN:
+            raise _MissionFailed(
+                REASON_GRIPPER_FAILED,
+                f'grip_state={self.grip_state.name}',
+            )
+
     def run_place_one(
         self,
         color: str,
@@ -410,17 +509,25 @@ class MissionRunner:
         stop: threading.Event,
         abort: threading.Event,
     ) -> MissionOutcome:
-        """Execute a single PLACE_ONE pick-and-place mission."""
-        cfg = self._cfg
-        current_step = Step.NONE
+        """
+        지정 색상의 블록 하나를 지정 마커의 다음 빈 슬롯에 옮기는 PLACE_ONE 미션을 실행한다.
 
-        def set_step(step: Step) -> None:
-            nonlocal current_step
-            current_step = step
-            self._on_step(step)
+        무엇을/왜: 놓기 책상 마커를 인식하고 슬롯 장부에서 빈 칸을 찾은 뒤 집기·놓기 후 복귀한다.
+        인자:
+            color: 집을 블록 색상.
+            marker_id: 놓을 대상 마커 ID.
+            stop: 중단 요청 이벤트.
+            abort: 외부 간섭 시 즉시 종료 확인용 이벤트.
+        반환:
+            미션 최종 종료 결과(MissionOutcome).
+        주의:
+            PLACE_ONE은 기존 슬롯 기록을 초기화하지 않는다.
+        """
+        cfg = self._cfg
+        self._current_step = Step.NONE
 
         try:
-            set_step(Step.OBSERVE)
+            self._set_step(Step.OBSERVE)
             self._call_move(
                 cfg.observe_place,
                 MoveMode.J,
@@ -429,11 +536,16 @@ class MissionRunner:
                 stop,
             )
 
-            set_step(Step.DETECT)
+            self._set_step(Step.DETECT)
             pallet_res = self._call_detect(Scene.PALLET, stop)
             marker = _find_marker(pallet_res.pallets, marker_id)
+            slot = self.slot_ledger.next_free(marker.marker_id)
+            if slot is None:
+                raise _MissionFailed(
+                    REASON_SLOTS_FULL, f'marker_id={marker_id}'
+                )
 
-            set_step(Step.OBSERVE)
+            self._set_step(Step.OBSERVE)
             self._call_move(
                 cfg.observe_pick,
                 MoveMode.J,
@@ -442,80 +554,17 @@ class MissionRunner:
                 stop,
             )
 
-            set_step(Step.DETECT)
+            self._set_step(Step.DETECT)
             pick_res = self._call_detect(Scene.PICK, stop)
             block = _find_best_block(
                 pick_res.blocks, color, cfg.min_confidence
             )
             # 검출 결과를 여기서 래칭해 이후 단계에서는 재검출 없이 동일 목표를 사용한다
-            pick_above, grasp = grasp_poses(block, cfg)
-            place_above, release = place_poses(marker, 0, cfg)
-
-            set_step(Step.APPROACH)
-            self._call_move(
-                pick_above,
-                MoveMode.J,
-                cfg.speed_j,
-                cfg.timeout_j_s,
-                stop,
-            )
-
-            set_step(Step.GRASP)
-            self._call_gripper(GripperCmd.OPEN, stop)
-            self._sleep(cfg.open_settle_s)
-            self._call_move(
-                grasp,
-                MoveMode.L,
-                cfg.speed_l,
-                cfg.timeout_l_s,
-                stop,
-            )
-            self._call_gripper(GripperCmd.CLOSE, stop)
-
-            set_step(Step.RETREAT)
-            self._call_move(
-                pick_above,
-                MoveMode.L,
-                cfg.speed_l,
-                cfg.timeout_l_s,
-                stop,
-            )
-
-            set_step(Step.PLACE)
-            self._call_move(
-                place_above,
-                MoveMode.J,
-                cfg.speed_j,
-                cfg.timeout_j_s,
-                stop,
-            )
-            self._call_move(
-                release,
-                MoveMode.L,
-                cfg.speed_l,
-                cfg.timeout_l_s,
-                stop,
-            )
-            self._call_gripper(GripperCmd.OPEN, stop)
-            self._sleep(cfg.open_settle_s)
-            self._call_move(
-                place_above,
-                MoveMode.L,
-                cfg.speed_l,
-                cfg.timeout_l_s,
-                stop,
-            )
-
-            set_step(Step.VERIFY)
-            if self.grip_state != GripState.OPEN:
-                raise _MissionFailed(
-                    REASON_GRIPPER_FAILED,
-                    f'grip_state={self.grip_state.name}',
-                )
+            self._pick_and_place(block, marker, slot, stop)
 
             self._on_placed(color, marker_id)
 
-            set_step(Step.RETURN_HOME)
+            self._set_step(Step.RETURN_HOME)
             self._call_move(
                 cfg.home,
                 MoveMode.J,
@@ -524,12 +573,16 @@ class MissionRunner:
                 stop,
             )
         except _MissionStopped as exc:
-            return MissionOutcome(Event.STOPPED, current_step, '', exc.detail)
+            return MissionOutcome(
+                Event.STOPPED, self._current_step, '', exc.detail
+            )
         except _MissionInterference as exc:
-            return self._handle_interference(current_step, exc.reason, abort)
+            return self._handle_interference(
+                self._current_step, exc.reason, abort
+            )
         except _MissionFailed as exc:
             return self._run_safe_finish(
-                current_step, exc.reason, exc.detail, stop, abort
+                self._current_step, exc.reason, exc.detail, stop, abort
             )
 
         return MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')

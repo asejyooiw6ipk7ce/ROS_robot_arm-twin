@@ -31,6 +31,7 @@ from ros2run_task_manager.task_constants import (
     REASON_MOVE_TIMEOUT,
     REASON_RECOVER_FAILED,
     REASON_SAFE_FINISH_FAILED,
+    REASON_SLOTS_FULL,
     REASON_UNKNOWN_COLOR,
     REASON_UNKNOWN_MARKER,
     ResultCode,
@@ -1321,3 +1322,69 @@ def test_h8_home_after_retreat_stopped_rises_once():
         ('move_to', cfg.home, MoveMode.J, cfg.speed_home, cfg.timeout_home_s),
         ('gripper', GripperCmd.OPEN),
     ]
+
+
+# ---------------------------------------------------------------------------
+# PLACE_ONE slot ledger scenarios R1 ~ R2 (palletizing spec §7)
+# ---------------------------------------------------------------------------
+
+
+def test_place_one_second_call_uses_next_slot():
+    """R1(슬롯 기록): 같은 runner로 같은 마커에 2회 PLACE_ONE 시 두 번째 release xy는 slot 1이다."""
+    cfg = _make_config()
+    control = FakeControl()
+    marker = _default_marker(marker_id=3)
+    perception = FakePerception(
+        pallet=DetectResult(success=True, pallets=(marker,)),
+        pick=DetectResult(
+            success=True,
+            blocks=(_default_block(color='RED', confidence=0.95),),
+        ),
+    )
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    first_outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+    first_call_count = len(control.calls)
+    second_outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert first_outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    assert second_outcome == MissionOutcome(
+        Event.DONE, Step.RETURN_HOME, '', ''
+    )
+
+    second_moves = [
+        call[1] for call in control.calls[first_call_count:] if call[0] == 'move_to'
+    ]
+    # move_to 순서: 0=obs_place, 1=obs_pick, 2=pick_above, 3=grasp, 4=pick_above,
+    #               5=place_above, 6=release, 7=place_above, 8=home
+    second_release = second_moves[6]
+    _, expected_slot1_release = place_poses(marker, 1, cfg)
+
+    assert second_release.x == pytest.approx(expected_slot1_release.x, abs=1e-9)
+    assert second_release.y == pytest.approx(expected_slot1_release.y, abs=1e-9)
+    assert second_release.z == pytest.approx(expected_slot1_release.z, abs=1e-9)
+
+
+def test_place_one_slots_full_fails_without_gripper():
+    """R2(슬롯 가득 참): 대상 마커 슬롯 8개가 모두 찼으면 그리퍼 호출 없이 FAILED/SLOTS_FULL이다."""
+    cfg = _make_config()
+    control = FakeControl()
+    perception = _default_perception()
+    runner = MissionRunner(control, perception, cfg, sleep=lambda _s: None)
+
+    for slot in range(8):
+        runner.slot_ledger.mark_filled(3, slot)
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome.event == Event.FAILED
+    assert outcome.step == Step.DETECT
+    assert outcome.reason == REASON_SLOTS_FULL
+    assert perception.calls == [Scene.PALLET]
+    assert not any(call[0] == 'gripper' for call in control.calls)
