@@ -449,7 +449,7 @@ class MissionRunner:
             )
             # 검출 결과를 여기서 래칭해 이후 단계에서는 재검출 없이 동일 목표를 사용한다
             pick_above, grasp = grasp_poses(block, cfg)
-            place_above, release = place_poses(marker, cfg)
+            place_above, release = place_poses(marker, 0, cfg)
 
             set_step(Step.APPROACH)
             self._call_move(

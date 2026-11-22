@@ -83,8 +83,10 @@ REASON_INTERNAL_ERROR = 'INTERNAL_ERROR'
 
 _POSE_NAMES = ('home', 'observe_pick', 'observe_place')
 _POSE_AXES = ('x', 'y', 'z', 'rz')
-_PALLET_OFFSET_PARAM = 'pallet.place_offset'
+_PALLET_SLOT_OFFSETS_PARAM = 'pallet.slot_offsets'
+_PALLET_LAYERS_PARAM = 'pallet.layers'
 _PALLET_HEIGHT_PARAM = 'pallet.block_height'
+_INT_TASK_YAML_KEYS = frozenset({'max_retries'})
 
 
 class TaskManagerNode(Node):
@@ -174,11 +176,16 @@ class TaskManagerNode(Node):
         )
 
     def _load_configs(self) -> tuple[TaskConfig, ClientTimeouts]:
-        """Declare required ROS parameters without defaults and validate configs."""
+        """필수 ROS 파라미터를 기본값 없이 선언하고 설정 객체를 검증해 반환한다."""
         declared: dict[str, Parameter] = {}
 
         for key in sorted(TASK_YAML_KEYS):
-            declared[key] = self.declare_parameter(key, Parameter.Type.DOUBLE)
+            param_type = (
+                Parameter.Type.INTEGER
+                if key in _INT_TASK_YAML_KEYS
+                else Parameter.Type.DOUBLE
+            )
+            declared[key] = self.declare_parameter(key, param_type)
         for key in sorted(CLIENT_TIMEOUT_YAML_KEYS):
             declared[key] = self.declare_parameter(key, Parameter.Type.DOUBLE)
         for pose_name in _POSE_NAMES:
@@ -187,8 +194,11 @@ class TaskManagerNode(Node):
                 declared[param_name] = self.declare_parameter(
                     param_name, Parameter.Type.DOUBLE
                 )
-        declared[_PALLET_OFFSET_PARAM] = self.declare_parameter(
-            _PALLET_OFFSET_PARAM, Parameter.Type.DOUBLE_ARRAY
+        declared[_PALLET_SLOT_OFFSETS_PARAM] = self.declare_parameter(
+            _PALLET_SLOT_OFFSETS_PARAM, Parameter.Type.DOUBLE_ARRAY
+        )
+        declared[_PALLET_LAYERS_PARAM] = self.declare_parameter(
+            _PALLET_LAYERS_PARAM, Parameter.Type.INTEGER
         )
         declared[_PALLET_HEIGHT_PARAM] = self.declare_parameter(
             _PALLET_HEIGHT_PARAM, Parameter.Type.DOUBLE
@@ -208,16 +218,22 @@ class TaskManagerNode(Node):
             raise ValueError(msg)
 
         task_dict: dict[str, Any] = {
-            key: float(declared[key].value) for key in TASK_YAML_KEYS
+            key: (
+                int(declared[key].value)
+                if key in _INT_TASK_YAML_KEYS
+                else float(declared[key].value)
+            )
+            for key in TASK_YAML_KEYS
         }
         for pose_name in _POSE_NAMES:
             task_dict[pose_name] = {
                 axis: float(declared[f'poses.{pose_name}.{axis}'].value)
                 for axis in _POSE_AXES
             }
-        task_dict['place_offset'] = tuple(
-            float(val) for val in declared[_PALLET_OFFSET_PARAM].value
-        )
+        task_dict['slot_offsets'] = [
+            float(val) for val in declared[_PALLET_SLOT_OFFSETS_PARAM].value
+        ]
+        task_dict['layers'] = int(declared[_PALLET_LAYERS_PARAM].value)
         task_dict['block_height'] = float(
             declared[_PALLET_HEIGHT_PARAM].value
         )

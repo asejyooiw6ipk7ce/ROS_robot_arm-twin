@@ -2,5 +2,7 @@
 /**:
   ros__parameters:
     pallet:
-      place_offset: [40.0, 0.0]
+      # 마커 중심 기준. 1행은 마커에서 60 mm 아래, 칸 간격 50 mm (Mock 임시값)
+      slot_offsets: [-25.0, -60.0, 25.0, -60.0, -25.0, -110.0, 25.0, -110.0]
+      layers: 2
       block_height: 25.0

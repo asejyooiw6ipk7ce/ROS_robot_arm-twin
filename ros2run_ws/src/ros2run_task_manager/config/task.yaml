@@ -1,6 +1,6 @@
 # ros2run_task_manager 내부 튜닝 파라미터 설정
 # 참고: home, observe_pick, observe_place는 ros2run_bringup/config/poses.yaml,
-#       place_offset, block_height는 ros2run_bringup/config/pallets.yaml에서 주입된다.
+#       slot_offsets, layers, block_height는 ros2run_bringup/config/pallets.yaml에서 주입된다.
 /**:
   ros__parameters:
     travel_z: 100.0         # [임시] 실측 후 조정
@@ -8,6 +8,7 @@
     release_clearance: 2.0  # [임시] 실측 후 조정
     rz_offset: 0.0          # [임시] 실측 후 조정
     min_confidence: 0.5     # [임시] 실측 후 조정
+    max_retries: 3          # [임시] 실측 후 조정
     speed_j: 30.0           # [임시] 실측 후 조정
     speed_l: 30.0           # [임시] 실측 후 조정
     speed_home: 10.0        # [임시] 실측 후 조정

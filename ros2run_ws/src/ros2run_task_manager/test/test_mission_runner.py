@@ -57,7 +57,14 @@ def _make_config(**overrides) -> TaskConfig:
         'grasp_depth': 10.0,
         'block_height': 25.0,
         'release_clearance': 2.0,
-        'place_offset': (40.0, 0.0),
+        'slot_offsets': (
+            (40.0, 0.0),
+            (90.0, 0.0),
+            (40.0, -50.0),
+            (90.0, -50.0),
+        ),
+        'layers': 2,
+        'max_retries': 3,
         'rz_offset': 0.0,
         'min_confidence': 0.5,
         'speed_j': 30.0,
@@ -361,7 +368,7 @@ def test_r1_place_one_success_exact_sequence_and_callbacks():
     )
 
     pick_above, grasp = grasp_poses(best_block, cfg)
-    place_above, release = place_poses(first_marker, cfg)
+    place_above, release = place_poses(first_marker, 0, cfg)
 
     assert outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
     assert runner.grip_state == GripState.OPEN
@@ -727,7 +734,7 @@ def test_r12_return_home_failure_keeps_on_placed_and_runs_safe_finish():
         'RED', 3, threading.Event(), threading.Event()
     )
 
-    place_above, _ = place_poses(_default_marker(marker_id=3), cfg)
+    place_above, _ = place_poses(_default_marker(marker_id=3), 0, cfg)
 
     assert outcome == MissionOutcome(
         Event.FAILED, Step.RETURN_HOME, REASON_MOVE_FAILED, 'home blocked'
@@ -1139,7 +1146,7 @@ def test_r15_place_above_rejected_keeps_pick_above_and_skips_safe_finish_rise():
     )
 
     pick_above, _ = grasp_poses(_default_block(color='RED', confidence=0.9), cfg)
-    place_above, _ = place_poses(_default_marker(marker_id=3), cfg)
+    place_above, _ = place_poses(_default_marker(marker_id=3), 0, cfg)
 
     assert outcome == MissionOutcome(
         Event.FAILED, Step.PLACE, REASON_MOVE_REJECTED, 'slot rejected'

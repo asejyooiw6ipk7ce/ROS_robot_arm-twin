@@ -100,13 +100,15 @@ def _valid_param_dict() -> dict[str, Any]:
         'poses.observe_place.y': -250.0,
         'poses.observe_place.z': 250.0,
         'poses.observe_place.rz': 0.0,
-        'pallet.place_offset': [50.0, -30.0],
+        'pallet.slot_offsets': [-25.0, -60.0, 25.0, -60.0, -25.0, -110.0, 25.0, -110.0],
+        'pallet.layers': 2,
         'pallet.block_height': 25.0,
         'travel_z': 150.0,
         'grasp_depth': 10.0,
         'release_clearance': 2.0,
         'rz_offset': 0.0,
         'min_confidence': 0.5,
+        'max_retries': 3,
         'speed_j': 30.0,
         'speed_l': 30.0,
         'speed_home': 15.0,
@@ -437,11 +439,18 @@ def _call_control(client, cmd: int) -> TaskControl.Response:
     'overrides, omit',
     [
         ({'poses.home.x': math.nan}, ()),
-        ({'pallet.place_offset': [math.nan, 0.0]}, ()),
+        (
+            {
+                'pallet.slot_offsets': [
+                    math.nan, -60.0, 25.0, -60.0, -25.0, -110.0, 25.0, -110.0,
+                ]
+            },
+            (),
+        ),
         ({'detect_timeout_s': math.nan}, ()),
         (None, ('travel_z',)),
         (None, ('poses.observe_pick.z',)),
-        (None, ('pallet.place_offset',)),
+        (None, ('pallet.slot_offsets',)),
     ],
 )
 def test_n1_nan_or_missing_parameter_fails_startup(overrides, omit):

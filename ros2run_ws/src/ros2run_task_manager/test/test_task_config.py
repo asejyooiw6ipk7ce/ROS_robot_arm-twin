@@ -25,7 +25,9 @@ def _valid_dict() -> dict:
         'grasp_depth': 10.0,
         'block_height': 25.0,
         'release_clearance': 2.0,
-        'place_offset': [50.0, -30.0],
+        'slot_offsets': [50.0, -30.0, 100.0, -30.0, 50.0, -80.0, 100.0, -80.0],
+        'layers': 2,
+        'max_retries': 3,
         'rz_offset': 0.0,
         'min_confidence': 0.5,
         'speed_j': 30.0,
@@ -48,7 +50,14 @@ def _make_config(**overrides) -> TaskConfig:
         'grasp_depth': 10.0,
         'block_height': 25.0,
         'release_clearance': 2.0,
-        'place_offset': (50.0, -30.0),
+        'slot_offsets': (
+            (50.0, -30.0),
+            (100.0, -30.0),
+            (50.0, -80.0),
+            (100.0, -80.0),
+        ),
+        'layers': 2,
+        'max_retries': 3,
         'rz_offset': 0.0,
         'min_confidence': 0.5,
         'speed_j': 30.0,
@@ -73,9 +82,18 @@ def test_valid_config_and_boundaries():
         speed_j=1.0,
         speed_l=100.0,
         speed_home=1.0,
-        place_offset=[10, -20],
+        slot_offsets=[[10, -20], [30, -20], [10, -40], [30, -40]],
+        layers=1,
+        max_retries=0,
     )
-    assert cfg.place_offset == (10.0, -20.0)
+    assert cfg.slot_offsets == (
+        (10.0, -20.0),
+        (30.0, -20.0),
+        (10.0, -40.0),
+        (30.0, -40.0),
+    )
+    assert cfg.layers == 1
+    assert cfg.max_retries == 0
     assert isinstance(cfg.travel_z, float)
 
     cfg_max_conf = _make_config(min_confidence=1.0)
@@ -111,10 +129,14 @@ def test_valid_config_and_boundaries():
         {'open_settle_s': 0.0},
         {'abort_wait_s': 0.0},
         {'abort_wait_s': math.nan},
-        {'place_offset': (1.0,)},
-        {'place_offset': (1.0, 2.0, 3.0)},
-        {'place_offset': (math.nan, 0.0)},
-        {'place_offset': (True, 0.0)},
+        {'layers': 0},
+        {'layers': True},
+        {'max_retries': -1},
+        {'max_retries': True},
+        {'slot_offsets': ((1.0, 2.0),)},
+        {'slot_offsets': ((1.0, 2.0), (3.0,), (4.0, 5.0), (6.0, 7.0))},
+        {'slot_offsets': ((math.nan, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))},
+        {'slot_offsets': ((True, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))},
         {'home': Pose(0.0, 0.0, math.nan, 0.0)},
         {'home': Pose(0.0, 0.0, 0.0, True)},  # type: ignore[arg-type]
         {'observe_pick': (0.0, 0.0, 0.0, 0.0)},
@@ -131,8 +153,33 @@ def test_from_dict_valid():
     """Verify TaskConfig.from_dict converts pose dicts and numeric fields."""
     cfg = TaskConfig.from_dict(_valid_dict())
     assert cfg.home == Pose(0.0, -400.0, 300.0, 0.0)
-    assert cfg.place_offset == (50.0, -30.0)
+    assert cfg.slot_offsets == (
+        (50.0, -30.0),
+        (100.0, -30.0),
+        (50.0, -80.0),
+        (100.0, -80.0),
+    )
+    assert cfg.layers == 2
+    assert cfg.max_retries == 3
     assert cfg.abort_wait_s == 5.0
+
+
+def test_c1_from_dict_rejects_invalid_slot_offsets_and_layers():
+    """C1: slot_offsets 길이 오류·비유한 값·layers<=0에 대해 ValueError를 낸다."""
+    bad_len = _valid_dict()
+    bad_len['slot_offsets'] = [0.0] * 6
+    with pytest.raises(ValueError):
+        TaskConfig.from_dict(bad_len)
+
+    bad_nan = _valid_dict()
+    bad_nan['slot_offsets'][3] = math.nan
+    with pytest.raises(ValueError):
+        TaskConfig.from_dict(bad_nan)
+
+    bad_layers = _valid_dict()
+    bad_layers['layers'] = 0
+    with pytest.raises(ValueError):
+        TaskConfig.from_dict(bad_layers)
 
 
 def test_from_dict_rejects_missing_and_unknown_keys():

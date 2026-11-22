@@ -24,7 +24,14 @@ def _make_config(**overrides) -> TaskConfig:
         'grasp_depth': 10.0,
         'block_height': 25.0,
         'release_clearance': 2.0,
-        'place_offset': (40.0, -20.0),
+        'slot_offsets': (
+            (40.0, -20.0),
+            (90.0, -20.0),
+            (40.0, -70.0),
+            (90.0, -70.0),
+        ),
+        'layers': 2,
+        'max_retries': 3,
         'rz_offset': 0.0,
         'min_confidence': 0.5,
         'speed_j': 30.0,
@@ -144,7 +151,12 @@ def test_place_poses_uses_full_marker_theta_for_slot_and_normalized_for_wrist():
         grasp_depth=10.0,
         block_height=25.0,
         release_clearance=2.0,
-        place_offset=(50.0, 0.0),
+        slot_offsets=(
+            (50.0, 0.0),
+            (100.0, 0.0),
+            (50.0, -50.0),
+            (100.0, -50.0),
+        ),
         rz_offset=-150.0,
     )
     # theta=95 -> slot_xy는 95도 회전, 손목은 normalize_square(95)=5 -> -150 + 5 = -145
@@ -156,7 +168,7 @@ def test_place_poses_uses_full_marker_theta_for_slot_and_normalized_for_wrist():
         z=-24.5,
         theta=95.0,
     )
-    above, release = place_poses(marker, cfg)
+    above, release = place_poses(marker, 0, cfg)
 
     expected_x = 200.0 + 50.0 * math.cos(math.radians(95.0))
     expected_y = -250.0 + 50.0 * math.sin(math.radians(95.0))
@@ -179,7 +191,12 @@ def test_place_poses_with_zero_release_clearance_and_180_marker_theta():
         grasp_depth=10.0,
         block_height=25.0,
         release_clearance=0.0,
-        place_offset=(40.0, -10.0),
+        slot_offsets=(
+            (40.0, -10.0),
+            (90.0, -10.0),
+            (40.0, -60.0),
+            (90.0, -60.0),
+        ),
         rz_offset=180.0,
     )
     marker = Marker(
@@ -190,7 +207,7 @@ def test_place_poses_with_zero_release_clearance_and_180_marker_theta():
         z=-20.0,
         theta=180.0,
     )
-    above, release = place_poses(marker, cfg)
+    above, release = place_poses(marker, 0, cfg)
 
     # theta=180 -> offset (40, -10) -> (-40, 10) -> (160, -190)
     # normalize_square(180)=0 -> rz = wrap_180(180 + 0) = -180
@@ -204,3 +221,37 @@ def test_place_poses_with_zero_release_clearance_and_180_marker_theta():
     assert release.y == pytest.approx(-190.0, abs=1e-9)
     assert release.z == pytest.approx(-5.0, abs=1e-9)
     assert release.rz == pytest.approx(-180.0, abs=1e-9)
+
+
+def test_g1_place_poses_second_layer_rotated_marker():
+    """G1: 마커 theta 90°, slot 5(2층 cell 1)일 때 90° 회전 xy와 2층 release z를 검증한다."""
+    cfg = _make_config(
+        travel_z=100.0,
+        grasp_depth=10.0,
+        block_height=25.0,
+        release_clearance=2.0,
+        slot_offsets=(
+            (-25.0, -60.0),
+            (25.0, -60.0),
+            (-25.0, -110.0),
+            (25.0, -110.0),
+        ),
+    )
+    marker = Marker(
+        color='BLUE',
+        marker_id=2,
+        x=450.0,
+        y=250.0,
+        z=-24.5,
+        theta=90.0,
+    )
+    above, release = place_poses(marker, 5, cfg)
+
+    # slot 5 -> layer=1, cell=1 -> offset (25, -60)을 90° 회전 -> (60, 25) -> (510, 275)
+    # 2층 윗면 = -24.5 + 2 * 25.0 = 25.5 -> release_z = 25.5 - 10.0 + 2.0 = 17.5
+    assert above.x == pytest.approx(510.0, abs=1e-9)
+    assert above.y == pytest.approx(275.0, abs=1e-9)
+    assert above.z == pytest.approx(100.0, abs=1e-9)
+    assert release.x == pytest.approx(510.0, abs=1e-9)
+    assert release.y == pytest.approx(275.0, abs=1e-9)
+    assert release.z == pytest.approx(17.5, abs=1e-9)

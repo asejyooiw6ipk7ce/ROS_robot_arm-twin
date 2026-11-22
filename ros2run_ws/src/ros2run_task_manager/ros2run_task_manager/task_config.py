@@ -23,6 +23,7 @@ TASK_YAML_KEYS = frozenset({
     'release_clearance',
     'rz_offset',
     'min_confidence',
+    'max_retries',
     'speed_j',
     'speed_l',
     'speed_home',
@@ -51,6 +52,13 @@ def _require_finite_float(value: Any, name: str) -> float:
     return num
 
 
+def _require_int(value: Any, name: str) -> int:
+    """불리언이 아닌 정수인지 검증하고 int로 반환한다."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f'{name} must be an integer, got {value!r}')
+    return int(value)
+
+
 def _validate_pose(value: Any, name: str) -> Pose:
     """Validate Pose instance and normalize its coordinates to finite floats."""
     if not isinstance(value, Pose):
@@ -63,16 +71,37 @@ def _validate_pose(value: Any, name: str) -> Pose:
     )
 
 
-def _validate_offset(value: Any) -> tuple[float, float]:
-    """Validate 2D place_offset and return (dx, dy) as finite floats."""
-    if not isinstance(value, (tuple, list)) or len(value) != 2:
+def _validate_slot_offsets(value: Any) -> tuple[tuple[float, float], ...]:
+    """마커 기준 1층 4칸 (dx, dy) 오프셋을 검증해 4쌍 튜플로 반환한다."""
+    if not isinstance(value, (tuple, list)) or len(value) != 4:
         raise ValueError(
-            f'place_offset must be a 2-element sequence, got {value!r}'
+            f'slot_offsets must be a 4-element sequence of (dx, dy), got {value!r}'
         )
-    return (
-        _require_finite_float(value[0], 'place_offset[0]'),
-        _require_finite_float(value[1], 'place_offset[1]'),
-    )
+    pairs: list[tuple[float, float]] = []
+    for idx, pair in enumerate(value):
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError(
+                f'slot_offsets[{idx}] must be a 2-element (dx, dy), got {pair!r}'
+            )
+        pairs.append((
+            _require_finite_float(pair[0], f'slot_offsets[{idx}][0]'),
+            _require_finite_float(pair[1], f'slot_offsets[{idx}][1]'),
+        ))
+    return tuple(pairs)
+
+
+def _parse_slot_offsets(raw: Any) -> tuple[tuple[float, float], ...]:
+    """길이 8의 평탄한 실수 시퀀스를 4개의 (dx, dy) 쌍으로 변환한다."""
+    # ROS 파라미터가 중첩 목록을 지원하지 않으므로 길이 8 평탄 목록으로 받아 4쌍으로 나눈다
+    if not isinstance(raw, (tuple, list)) or len(raw) != 8:
+        raise ValueError(
+            f'slot_offsets must be an 8-element sequence, got {raw!r}'
+        )
+    flat = [
+        _require_finite_float(val, f'slot_offsets[{idx}]')
+        for idx, val in enumerate(raw)
+    ]
+    return tuple((flat[i], flat[i + 1]) for i in range(0, 8, 2))
 
 
 def _parse_pose(raw: Any, name: str) -> Pose:
@@ -97,7 +126,7 @@ def _parse_pose(raw: Any, name: str) -> Pose:
 
 @dataclass(frozen=True)
 class TaskConfig:
-    """Immutable and validated configuration for MissionRunner."""
+    """MissionRunner 실행에 사용하는 불변 검증 설정."""
 
     home: Pose
     observe_pick: Pose
@@ -106,7 +135,9 @@ class TaskConfig:
     grasp_depth: float
     block_height: float
     release_clearance: float
-    place_offset: tuple[float, float]
+    slot_offsets: tuple[tuple[float, float], ...]  # 마커 좌표계 기준 1층 4칸 (dx, dy) mm
+    layers: int  # 쌓는 층 수 (1 이상)
+    max_retries: int  # PALLETIZING 미션 전체에서 허용하는 파지 재시도 횟수 (0 이상)
     rz_offset: float
     min_confidence: float
     speed_j: float
@@ -119,7 +150,7 @@ class TaskConfig:
     abort_wait_s: float
 
     def __post_init__(self) -> None:
-        """Validate all configuration fields and normalize numeric types."""
+        """모든 설정 필드의 범위·유한성·타입을 검증하고 정규화한다."""
         object.__setattr__(self, 'home', _validate_pose(self.home, 'home'))
         object.__setattr__(
             self,
@@ -132,7 +163,15 @@ class TaskConfig:
             _validate_pose(self.observe_place, 'observe_place'),
         )
         object.__setattr__(
-            self, 'place_offset', _validate_offset(self.place_offset)
+            self,
+            'slot_offsets',
+            _validate_slot_offsets(self.slot_offsets),
+        )
+        object.__setattr__(
+            self, 'layers', _require_int(self.layers, 'layers')
+        )
+        object.__setattr__(
+            self, 'max_retries', _require_int(self.max_retries, 'max_retries')
         )
 
         scalar_names = (
@@ -155,6 +194,12 @@ class TaskConfig:
             val = _require_finite_float(getattr(self, name), name)
             object.__setattr__(self, name, val)
 
+        if self.layers < 1:
+            raise ValueError(f'layers must be >= 1, got {self.layers!r}')
+        if self.max_retries < 0:
+            raise ValueError(
+                f'max_retries must be >= 0, got {self.max_retries!r}'
+            )
         if self.grasp_depth <= 0.0:
             raise ValueError(
                 f'grasp_depth must be > 0, got {self.grasp_depth!r}'
@@ -195,7 +240,7 @@ class TaskConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> 'TaskConfig':
-        """Build a TaskConfig from a flat dictionary of parameter values."""
+        """평탄한 파라미터 딕셔너리에서 TaskConfig 인스턴스를 생성한다."""
         if not isinstance(data, Mapping):
             raise ValueError(
                 f'TaskConfig data must be a mapping, got {type(data).__name__}'
@@ -214,6 +259,7 @@ class TaskConfig:
         kwargs: dict[str, Any] = dict(data)
         for pose_key in ('home', 'observe_pick', 'observe_place'):
             kwargs[pose_key] = _parse_pose(data[pose_key], pose_key)
+        kwargs['slot_offsets'] = _parse_slot_offsets(data['slot_offsets'])
 
         return cls(**kwargs)
 
