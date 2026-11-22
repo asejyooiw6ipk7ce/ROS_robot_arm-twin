@@ -1,0 +1,6 @@
+/**:
+  ros__parameters:
+    move_delay_s: 1.0         # 이동 한 번에 걸리는 가짜 시간 (STOP 시험이 가능하도록 1 s 이상)
+    gripper_delay_s: 0.3
+    default_timeout_s: 65.0   # MoveTo.timeout_s=0일 때 (control.yaml과 같은 값)
+    close_grip_state: HOLDING # HOLDING 또는 EMPTY
