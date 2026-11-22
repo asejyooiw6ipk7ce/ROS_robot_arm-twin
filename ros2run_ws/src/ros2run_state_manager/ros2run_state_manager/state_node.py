@@ -366,22 +366,20 @@ class StateManagerNode(Node):
         self._pending_calls = remaining
 
         for call in expired:
-            client = (
-                self._task_start_client
-                if call.kind == CALL_KIND_START
-                else self._task_control_client
-            )
-            try:
-                client.remove_pending_request(call.future)
-            except Exception:
-                pass
-
             if call.kind == CALL_KIND_START:
+                # START 타임아웃 시 remove_pending_request를 부르면 rclpy가 뒤늦게 도착한 응답을
+                # 버려 _on_start_done이 실행되지 않으므로, done 콜백을 살려 늦은 수락 → ABORT 경로를 보장한다.
+                # 응답이 끝내 오지 않는 future가 남을 수 있으나 StartTask는 task가 즉시 응답하므로 무시해도 되는 수준이다.
                 self.get_logger().warning(
                     f'task/start 응답 시간 초과(request_id={call.request_id})'
                 )
                 self._fsm.on_start_timeout(call.request_id)
             else:
+                # CONTROL 늦은 응답은 쓸 곳이 없으므로 타임아웃 시 pending request를 정리한다.
+                try:
+                    self._task_control_client.remove_pending_request(call.future)
+                except Exception:
+                    pass
                 self.get_logger().warning(
                     f'task/control 응답 시간 초과(cmd={call.request_id})'
                 )

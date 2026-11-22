@@ -1,6 +1,7 @@
 """StateManagerNode ROS 2 서비스·토픽·자동 HOME 연결 테스트."""
 
 import os
+import threading
 import time
 
 import pytest
@@ -11,7 +12,10 @@ from rclpy.parameter import Parameter
 from ros2run_interfaces.msg import SystemStatus, TaskStatus
 from ros2run_interfaces.srv import StartTask, SystemCommand, TaskControl
 
-from ros2run_state_manager.state_constants import REASON_TASK_UNAVAILABLE
+from ros2run_state_manager.state_constants import (
+    REASON_TASK_TIMEOUT,
+    REASON_TASK_UNAVAILABLE,
+)
 from ros2run_state_manager.state_node import (
     DEFAULT_NAMESPACE,
     LATCHED_QOS,
@@ -216,5 +220,125 @@ def test_start_command_transitions_to_running_with_fake_task_servers():
         )
     finally:
         executor.shutdown()
+        peer_node.destroy_node()
+        state_node.destroy_node()
+
+
+def test_start_timeout_late_acceptance_sends_abort_and_keeps_idle():
+    """가짜 StartTask가 타임아웃 후 늦게 수락할 때 TIMEOUT 기록·ABORT 전송·IDLE 유지를 검증한다."""
+    state_node = StateManagerNode(
+        parameter_overrides=[
+            Parameter('enable_robot_monitor', Parameter.Type.BOOL, False),
+            Parameter('start_task_timeout_s', Parameter.Type.DOUBLE, 0.3),
+            Parameter('tick_period_s', Parameter.Type.DOUBLE, 0.05),
+            Parameter('status_period_s', Parameter.Type.DOUBLE, 60.0),
+        ]
+    )
+    peer_node = Node('test_state_late_accept_peer')
+    task_peer = Node('test_state_late_accept_task_peer')
+    statuses: list[SystemStatus] = []
+    control_cmds: list[int] = []
+    task_status_pub = task_peer.create_publisher(
+        TaskStatus,
+        _fr5_name(TASK_STATUS_TOPIC),
+        LATCHED_QOS,
+    )
+
+    def _on_task_start(req, res):
+        if req.mission_type == StartTask.Request.HOME:
+            res.accepted = True
+            res.message = ''
+            res.mission_id = 1
+            return res
+        if req.mission_type == StartTask.Request.PALLETIZING:
+            # start_task_timeout_s(0.3s)보다 늦게 수락 응답을 돌려준다.
+            time.sleep(0.6)
+            res.accepted = True
+            res.message = ''
+            res.mission_id = 9
+            return res
+        res.accepted = False
+        res.message = 'UNEXPECTED_MISSION'
+        res.mission_id = 0
+        return res
+
+    def _on_task_control(req, res):
+        control_cmds.append(int(req.cmd))
+        res.accepted = True
+        res.message = ''
+        return res
+
+    task_peer.create_service(StartTask, _fr5_name(TASK_START_SERVICE), _on_task_start)
+    task_peer.create_service(TaskControl, _fr5_name(TASK_CONTROL_SERVICE), _on_task_control)
+    peer_node.create_subscription(
+        SystemStatus,
+        _fr5_name(SYSTEM_STATUS_TOPIC),
+        statuses.append,
+        LATCHED_QOS,
+    )
+    cmd_client = peer_node.create_client(SystemCommand, _fr5_name(SYSTEM_COMMAND_SERVICE))
+
+    executor = SingleThreadedExecutor()
+    executor.add_node(state_node)
+    executor.add_node(peer_node)
+    task_executor = SingleThreadedExecutor()
+    task_executor.add_node(task_peer)
+    task_thread = threading.Thread(target=task_executor.spin, daemon=True)
+    task_thread.start()
+
+    try:
+        assert _spin_until(executor, cmd_client.service_is_ready)
+        assert _spin_until(
+            executor,
+            lambda: any(
+                s.state == SystemStatus.HOMING and s.mission_id == 1 for s in statuses
+            ),
+        )
+        task_status_pub.publish(
+            TaskStatus(
+                mission_id=1,
+                mission_type=StartTask.Request.HOME,
+                event=TaskStatus.EV_DONE,
+                reason='',
+            )
+        )
+        assert _spin_until(
+            executor,
+            lambda: any(
+                s.state == SystemStatus.IDLE
+                and s.last_event == SystemStatus.EVT_MISSION_DONE
+                for s in statuses
+            ),
+        )
+
+        base_idx = len(statuses)
+        future = cmd_client.call_async(
+            SystemCommand.Request(cmd=SystemCommand.Request.START, param='')
+        )
+        assert _spin_until(executor, future.done)
+        assert future.result().accepted is True
+
+        # 1) 타임아웃으로 COMMAND_REJECTED / TASK_TIMEOUT 및 IDLE 상태 확인
+        assert _spin_until(
+            executor,
+            lambda: any(
+                s.state == SystemStatus.IDLE
+                and s.last_event == SystemStatus.EVT_COMMAND_REJECTED
+                and s.message == REASON_TASK_TIMEOUT
+                for s in statuses[base_idx:]
+            ),
+        )
+
+        # 2) 지연된 수락 도착 후 TaskControl(ABORT) 전송 확인
+        assert _spin_until(executor, lambda: TaskControl.Request.ABORT in control_cmds)
+
+        # 3) ABORT 이후에도 상태는 IDLE로 유지됨을 확인
+        assert all(s.state == SystemStatus.IDLE for s in statuses[base_idx:])
+        assert statuses[-1].state == SystemStatus.IDLE
+    finally:
+        task_executor.shutdown()
+        task_thread.join(timeout=2.0)
+        executor.shutdown()
+        task_peer.destroy_node()
         peer_node.destroy_node()
         state_node.destroy_node()
