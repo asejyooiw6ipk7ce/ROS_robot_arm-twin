@@ -241,3 +241,25 @@ def test_poll_auto_home_once_and_disarmed_on_error():
     fsm_err = SystemFsm()
     fsm_err.on_robot_condition(RobotCondition.LINK_LOST)
     assert fsm_err.poll_auto_home(RobotCondition.OK, task_ready=True) is None
+
+
+def test_reused_mission_id_after_task_restart_handles_done():
+    """노드 재기동으로 같은 mission_id가 다시 발급돼도 종료 이벤트(DONE)를 정상 처리한다."""
+    fsm = SystemFsm()
+    req1 = fsm.handle_command(SystemCmd.START, RobotCondition.OK, task_ready=True).start
+    assert req1 is not None
+    fsm.on_start_response(req1.request_id, accepted=True, message='', mission_id=1)
+    fsm.on_task_status(mission_id=1, event=TaskEvent.DONE, reason='')
+    assert fsm.state == SystemState.IDLE
+    assert fsm.last_event == EVT_MISSION_DONE
+
+    # task_manager 재기동으로 mission_id=1이 재발급되는 상황
+    req2 = fsm.handle_command(SystemCmd.START, RobotCondition.OK, task_ready=True).start
+    assert req2 is not None
+    fsm.on_start_response(req2.request_id, accepted=True, message='', mission_id=1)
+    assert fsm.state == SystemState.RUNNING
+    assert fsm.last_event == EVT_MISSION_STARTED
+
+    fsm.on_task_status(mission_id=1, event=TaskEvent.DONE, reason='')
+    assert fsm.state == SystemState.IDLE
+    assert fsm.last_event == EVT_MISSION_DONE

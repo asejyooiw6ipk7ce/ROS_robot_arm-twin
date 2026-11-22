@@ -357,6 +357,8 @@ class SystemFsm:
             self._state = target_state
             self._error_code = ERR_NONE
             self._mission_id = int(mission_id)
+            # task_manager 재기동 등으로 같은 mission_id가 다시 발급돼도 종료를 처리하도록 초기화한다.
+            self._handled_mission_id = None
             self._last_event = EVT_MISSION_STARTED
             self._message = ''
             return None
