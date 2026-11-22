@@ -1,0 +1,11 @@
+# mock_perception이 Detect에 돌려주는 고정 장면 (base_link, mm, deg)
+# 블록 z = 블록 윗면, 마커 z = 책상 면 (safety.yaml 주석: 책상 면 약 -24.5 mm)
+# 계산 확인: RED 파지 z = 0.5 - grasp_depth(10) = -9.5 >= z_min(-15),
+#            놓기 release z = -24.5 + 25 - 10 + 2 = -7.5 >= z_min(-15)
+blocks:
+  - {color: RED,    x: 400.0, y: -250.0, z: 0.5, theta: 10.0,  confidence: 0.95}
+  - {color: BLUE,   x: 450.0, y: -200.0, z: 0.5, theta: -30.0, confidence: 0.90}
+  - {color: YELLOW, x: 350.0, y: -150.0, z: 0.5, theta: 0.0,   confidence: 0.40}  # min_confidence(0.5) 미만 → 선택되지 않음
+pallets:
+  - {color: RED,  marker_id: 1, x: 400.0, y: 200.0, z: -24.5, theta: 0.0}
+  - {color: BLUE, marker_id: 2, x: 450.0, y: 250.0, z: -24.5, theta: 90.0}

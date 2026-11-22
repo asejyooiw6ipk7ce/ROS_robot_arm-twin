@@ -13,6 +13,7 @@ setup(
         ('share/' + package_name + '/config', [
             'config/task.yaml',
             'config/mock_control.yaml',
+            'config/mock_scene.yaml',
         ]),
     ],
     install_requires=['setuptools'],
@@ -30,6 +31,7 @@ setup(
         'console_scripts': [
             'task_node = ros2run_task_manager.task_node:main',
             'mock_control_node = ros2run_task_manager.mock_control_node:main',
+            'mock_perception_node = ros2run_task_manager.mock_perception_node:main',
         ],
     },
 )
