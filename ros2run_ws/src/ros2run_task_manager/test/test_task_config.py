@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from ros2run_task_manager.task_config import TASK_YAML_KEYS, TaskConfig
+from ros2run_task_manager.task_config import (
+    CLIENT_TIMEOUT_YAML_KEYS,
+    ClientTimeouts,
+    TASK_YAML_KEYS,
+    TaskConfig,
+)
 from ros2run_task_manager.task_types import Pose
 
 
@@ -165,16 +170,102 @@ def test_from_dict_rejects_invalid_pose_value(bad_pose):
 
 
 def test_task_yaml_keys_match_expected_schema_and_load_into_config():
-    """Verify config/task.yaml keys exactly match TASK_YAML_KEYS and load cleanly."""
+    """Verify config/task.yaml keys match TaskConfig and ClientTimeouts schemas."""
     pkg_root = Path(__file__).resolve().parents[1]
     task_yaml_path = pkg_root / 'config' / 'task.yaml'
     yaml_data = yaml.safe_load(task_yaml_path.read_text(encoding='utf-8'))
     yaml_params = yaml_data['/**']['ros__parameters']
 
-    assert set(yaml_params.keys()) == TASK_YAML_KEYS
+    assert set(yaml_params.keys()) == TASK_YAML_KEYS | CLIENT_TIMEOUT_YAML_KEYS
 
     merged = _valid_dict()
-    merged.update(yaml_params)
+    merged.update({key: yaml_params[key] for key in TASK_YAML_KEYS})
     cfg = TaskConfig.from_dict(merged)
     assert cfg.travel_z == yaml_params['travel_z']
     assert cfg.abort_wait_s == yaml_params['abort_wait_s']
+
+    timeouts = ClientTimeouts.from_dict(
+        {key: yaml_params[key] for key in CLIENT_TIMEOUT_YAML_KEYS}
+    )
+    assert timeouts.detect_timeout_s == yaml_params['detect_timeout_s']
+    assert timeouts.move_timeout_margin_s == yaml_params['move_timeout_margin_s']
+    assert timeouts.gripper_timeout_s == yaml_params['gripper_timeout_s']
+    assert timeouts.recover_timeout_s == yaml_params['recover_timeout_s']
+
+
+def _valid_timeouts_dict() -> dict:
+    return {
+        'detect_timeout_s': 5.0,
+        'move_timeout_margin_s': 2.0,
+        'gripper_timeout_s': 7.0,
+        'recover_timeout_s': 10.0,
+    }
+
+
+def test_client_timeouts_valid_and_immutable():
+    """Verify ClientTimeouts normalizes numeric types and stays immutable."""
+    timeouts = ClientTimeouts(
+        detect_timeout_s=5,
+        move_timeout_margin_s=2,
+        gripper_timeout_s=7.5,
+        recover_timeout_s=10,
+    )
+    assert timeouts.detect_timeout_s == 5.0
+    assert isinstance(timeouts.detect_timeout_s, float)
+    assert isinstance(timeouts.move_timeout_margin_s, float)
+    assert timeouts.gripper_timeout_s == 7.5
+    assert isinstance(timeouts.recover_timeout_s, float)
+
+    with pytest.raises(FrozenInstanceError):
+        timeouts.detect_timeout_s = 1.0  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    'overrides',
+    [
+        {'detect_timeout_s': 0.0},
+        {'detect_timeout_s': -1.0},
+        {'detect_timeout_s': math.nan},
+        {'detect_timeout_s': math.inf},
+        {'detect_timeout_s': -math.inf},
+        {'detect_timeout_s': True},
+        {'detect_timeout_s': '5.0'},
+        {'move_timeout_margin_s': 0.0},
+        {'move_timeout_margin_s': -0.5},
+        {'move_timeout_margin_s': math.nan},
+        {'gripper_timeout_s': 0.0},
+        {'gripper_timeout_s': math.inf},
+        {'recover_timeout_s': -2.0},
+        {'recover_timeout_s': False},
+    ],
+)
+def test_client_timeouts_rejects_invalid_values(overrides):
+    """Verify ClientTimeouts rejects non-positive, non-finite, or wrong-type fields."""
+    params = _valid_timeouts_dict()
+    params.update(overrides)
+    with pytest.raises(ValueError):
+        ClientTimeouts(**params)
+
+
+def test_client_timeouts_from_dict_valid_and_errors():
+    """Verify ClientTimeouts.from_dict checks exact keys and mapping type."""
+    timeouts = ClientTimeouts.from_dict(_valid_timeouts_dict())
+    assert timeouts == ClientTimeouts(
+        detect_timeout_s=5.0,
+        move_timeout_margin_s=2.0,
+        gripper_timeout_s=7.0,
+        recover_timeout_s=10.0,
+    )
+
+    missing = _valid_timeouts_dict()
+    del missing['recover_timeout_s']
+    with pytest.raises(ValueError):
+        ClientTimeouts.from_dict(missing)
+
+    unknown = _valid_timeouts_dict()
+    unknown['extra_timeout_s'] = 1.0
+    with pytest.raises(ValueError):
+        ClientTimeouts.from_dict(unknown)
+
+    with pytest.raises(ValueError):
+        ClientTimeouts.from_dict(['not', 'a', 'mapping'])  # type: ignore[arg-type]

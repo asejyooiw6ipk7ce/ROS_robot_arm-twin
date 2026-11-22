@@ -1,0 +1,9 @@
+# 티칭 좌표 (base_link, mm, deg). 값은 시험·현장 담당이 티칭 후 입력한다.
+# 주의: 티칭 전 값은 .nan이다. TaskConfig가 비유한 값을 거부하므로 티칭 전에는 task_node가 기동하지 않는다(의도된 동작).
+#       잘못된 임시 좌표로 로봇이 움직이는 일을 막기 위해서다.
+/**:
+  ros__parameters:
+    poses:
+      home:          {x: .nan, y: .nan, z: .nan, rz: .nan}
+      observe_pick:  {x: .nan, y: .nan, z: .nan, rz: .nan}
+      observe_place: {x: .nan, y: .nan, z: .nan, rz: .nan}

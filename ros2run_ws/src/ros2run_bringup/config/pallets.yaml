@@ -1,0 +1,7 @@
+# 색 마커(팔레트) 관련 값. [Vision 합의 필요] perception이 쓸 키(마커 id ↔ 색, ArUco 사전, 마커 크기 등)는
+# Vision 담당과 정한 뒤 이 파일에 추가한다. 지금은 task_manager가 쓰는 키만 둔다.
+/**:
+  ros__parameters:
+    pallet:
+      place_offset: [.nan, .nan]   # 마커 기준 첫 슬롯 오프셋 [dx, dy] mm. 마커를 가리지 않는 위치 (실측 전 .nan)
+      block_height: 25.0           # mm

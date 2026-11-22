@@ -1,11 +1,13 @@
 """Validated configuration dataclass for task_manager mission execution."""
 
 # [모듈 개요]
-# task_manager 실행기가 사용하는 설정값 묶음(TaskConfig)과 생성 시 검증·dict 변환을 제공한다.
+# task_manager 실행기와 서비스 클라이언트가 사용하는 설정값 묶음(TaskConfig, ClientTimeouts)과
+# 생성 시 검증·dict 변환을 제공한다.
 #   - 기본값을 코드에 하드코딩하지 않고, task.yaml 및 bringup 설정(poses, pallets)에서
 #     모아 주입한다.
 #   - MotionGuard와 동일하게 비유한 값(NaN/inf)이나 범위 위반 시 ValueError를 발생시킨다.
-#   - TASK_YAML_KEYS는 config/task.yaml과 키 집합을 일치시키기 위한 참조 상수다.
+#   - TASK_YAML_KEYS, CLIENT_TIMEOUT_YAML_KEYS는 config/task.yaml과 키 집합을 일치시키기 위한
+#     참조 상수다.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -29,6 +31,13 @@ TASK_YAML_KEYS = frozenset({
     'timeout_home_s',
     'open_settle_s',
     'abort_wait_s',
+})
+
+CLIENT_TIMEOUT_YAML_KEYS = frozenset({
+    'detect_timeout_s',
+    'move_timeout_margin_s',
+    'gripper_timeout_s',
+    'recover_timeout_s',
 })
 
 
@@ -207,3 +216,42 @@ class TaskConfig:
             kwargs[pose_key] = _parse_pose(data[pose_key], pose_key)
 
         return cls(**kwargs)
+
+
+@dataclass(frozen=True)
+class ClientTimeouts:
+    """Immutable and validated timeout configuration for ROS service clients."""
+
+    detect_timeout_s: float
+    move_timeout_margin_s: float
+    gripper_timeout_s: float
+    recover_timeout_s: float
+
+    def __post_init__(self) -> None:
+        """Validate all client timeout fields as finite positive floats."""
+        for f in fields(self):
+            val = _require_finite_float(getattr(self, f.name), f.name)
+            if val <= 0.0:
+                raise ValueError(f'{f.name} must be > 0, got {val!r}')
+            object.__setattr__(self, f.name, val)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'ClientTimeouts':
+        """Build a ClientTimeouts from a flat dictionary of timeout values."""
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                'ClientTimeouts data must be a mapping, '
+                f'got {type(data).__name__}'
+            )
+
+        expected_keys = {f.name for f in fields(cls)}
+        provided_keys = set(data.keys())
+        missing = expected_keys - provided_keys
+        unknown = provided_keys - expected_keys
+        if missing or unknown:
+            raise ValueError(
+                f'ClientTimeouts keys mismatch: missing={sorted(missing)}, '
+                f'unknown={sorted(unknown)}'
+            )
+
+        return cls(**dict(data))

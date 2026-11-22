@@ -16,3 +16,7 @@
     timeout_home_s: 65.0    # [임시] 실측 후 조정
     open_settle_s: 1.0      # [임시] 실측 후 조정
     abort_wait_s: 5.0       # [임시] 실측 후 조정
+    detect_timeout_s: 5.0        # [임시] 실측 후 조정
+    move_timeout_margin_s: 2.0   # [임시] 실측 후 조정
+    gripper_timeout_s: 7.0       # [임시] 실측 후 조정
+    recover_timeout_s: 10.0      # [임시] 실측 후 조정
