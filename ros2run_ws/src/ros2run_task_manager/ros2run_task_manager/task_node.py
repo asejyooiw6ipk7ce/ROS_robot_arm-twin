@@ -1,73 +1,540 @@
-"""task_manager 노드 (골격). 아직 구현 전이라 실행하면 NotImplementedError가 난다."""
+"""ROS 2 TaskManagerNode executing FR5 missions and publishing TaskStatus."""
 
-# [신규 2026-11-20] task_manager: 미션 순서(찾기, 집기, 놓기, 확인)를 실행하고 진행 상황을 발행
-# 스펙: §2, §4.3(StartTask 서버), §4.4(TaskControl 서버), §4.5(TaskStatus), §4.6(Detect 호출),
-#       §4.8(MoveTo 호출), §4.9(Gripper·Stop 호출), §5(StartTask 규칙)
-# 담당: 미정 (확인 필요)
-#
-# 이 노드가 할 일:
-#
-#   [A] 미션 시작 (/fr5/task/start, StartTask)
-#     1. 거부 조건을 먼저 확인하고 바로 응답한다.
-#        - 이미 실행 중이면 BUSY
-#        - PALLETIZING, PLACE_ONE이고 그리퍼에 블록이 있으면 GRIPPER_HOLDING
-#        - PALLETIZING, PLACE_ONE이고 그리퍼 상태가 GRIP_UNKNOWN이면 GRIPPER_UNKNOWN
-#        - HOME은 그리퍼 상태로 거부하지 않는다.
-#        - PLACE_ONE인데 param JSON을 읽을 수 없으면 BAD_PARAM
-#     2. 수락하면 mission_id를 새로 발급해 응답한다. 거부면 mission_id=0이다.
-#     3. 실행기는 별도 콜백 그룹에서 시작한다. 서비스 콜백 안에서 미션 전체를 돌리지 않는다.
-#     4. 새 미션을 시작할 때 placed 목록(placed_colors, placed_marker_ids)을 비운다.
-#
-#   [B] PLACE_ONE 미션 실행 순서 (블록 하나를 지정한 마커에 놓기)
-#     1. OBSERVE: 카메라 자세로 이동하거나, 이동 없이 바로 다음 단계로 간다. 자세 값은 YAML [TBD].
-#     2. DETECT:
-#        - /fr5/perception/detect를 scene=PICK으로 호출해 요청한 색 블록을 찾는다.
-#          없으면 EV_FAILED, reason=UNKNOWN_COLOR로 끝낸다.
-#        - scene=PALLET으로 호출해 요청한 마커를 찾는다. 없으면 EV_FAILED, reason=UNKNOWN_MARKER.
-#        - 이 검증은 수락 후 이 단계에서 한다. StartTask 응답 시간(2 s) 안에 끝내지 않는다.
-#        - Detect 타임아웃은 5 s다.
-#     3. APPROACH: 블록 위 접근 지점으로 MoveTo(MODE_J 또는 MODE_L)를 보낸다.
-#        - 타임아웃은 timeout_s + 2 s다. 접근 높이는 YAML [TBD].
-#     4. GRASP: Gripper(CLOSE)를 보낸다. 응답의 grip_state가 GRIP_HOLDING이어야 다음으로 간다.
-#        GRIP_EMPTY이면 실패로 처리한다.
-#     5. RETREAT: 블록을 든 채 안전 높이로 올라간다(MoveTo).
-#     6. PLACE: 마커 위 지점으로 MoveTo를 보낸 뒤 Gripper(OPEN)을 보낸다.
-#     7. VERIFY: 그리퍼 상태로 놓였는지 확인한다.
-#     8. 성공하면 placed_colors와 placed_marker_ids에 추가하고 placed_count를 늘린 뒤 EV_DONE을 보낸다.
-#
-#   [C] 실패 처리
-#     1. MoveTo나 Gripper의 result_code가 OK가 아니면 실패로 본다.
-#     2. 실패하면 STEP_SAFE_FINISH: 안전 높이로 올린 뒤 홈으로 간다. 그다음 EV_FAILED를 보낸다.
-#     3. HOME 미션은 실패해도 EV_FAILED를 보내지 않는다. 대신 EV_ERROR를 보낸다.
-#        (FAILED는 "안전 마무리 성공"을 뜻하므로 HOME 미션에는 쓰지 않는다.)
-#
-#   [D] 정지 (/fr5/task/control, TaskControl)
-#     1. STOP: /fr5/control/stop을 호출하고 종료한다. 종료 이벤트는 EV_STOPPED다.
-#     2. ABORT: /fr5/control/stop을 시도만 하고, 실패해도 무시하고 즉시 종료한다.
-#        E-Stop, 연결 끊김, 수동 모드에서 쓴다.
-#     3. 두 경우 모두 응답은 accepted와 message로 돌려준다.
-#
-#   [E] 그리퍼 상태 저장
-#     - 마지막 Gripper 응답의 grip_state를 저장해 두고 다음 StartTask 판단에 쓴다.
-#     - 기동 직후에는 GRIP_UNKNOWN이다. 이때 PALLETIZING과 PLACE_ONE은 거부된다.
-#
-#   [F] 진행 상황 발행 (/fr5/task/status, TaskStatus)
-#     1. 단계가 바뀔 때와 1 Hz로 발행한다. QoS는 reliable, transient_local, depth 1.
-#     2. placed_count는 placed_colors 배열의 길이와 같아야 한다.
-#
-# 호출하는 곳:
-#   - state_manager가 StartTask, TaskControl을 호출한다.
-#   - 이 노드는 perception(Detect)과 control(MoveTo, Gripper, Stop, Recover)을 호출한다.
-#   - control 서비스 이름은 스펙 기준 /fr5/control/* 다. 현재 control_node는 /control/*를 쓰므로
-#     통합 전에 맞춰야 한다.
-#
-# 완료 조건 (각각 확인):
-#   - mock_perception, mock_control로 PLACE_ONE 한 번이 EV_DONE까지 간다.
-#   - 없는 색을 요청하면 EV_FAILED, reason=UNKNOWN_COLOR로 끝난다.
+# [모듈 개요]
+# task_manager의 MissionRunner를 ROS 2 인터페이스에 연결하는 노드.
+# 기본 namespace('/fr5') 아래 상대 경로 인터페이스를 제공한다:
+#   - 서버: task/start (StartTask), task/control (TaskControl)
+#   - 발행: task/status (TaskStatus, TRANSIENT_LOCAL + 1 Hz 재발행)
+#   - 클라이언트: control/move_to, control/gripper, control/recover, control/stop,
+#                 perception/detect
+# 실행 모델: MultiThreadedExecutor(EXECUTOR_NUM_THREADS=5) +
+#   MutuallyExclusiveCallbackGroup 5개(_start_group, _control_group,
+#   _mission_group, _client_group, _status_group)로 수락·정지·미션·응답·주기 발행을
+#   분리한다. 락 순서는 _send_lock -> _state_lock으로 고정한다.
+
+import threading
+import traceback
+from typing import Any, Optional
+
+import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
+from ros2run_interfaces.msg import TaskStatus
+from ros2run_interfaces.srv import StartTask, TaskControl
+
+from ros2run_task_manager.mission_params import parse_place_one_param
+from ros2run_task_manager.mission_runner import MissionRunner
+from ros2run_task_manager.service_clients import ControlClient, PerceptionClient
+from ros2run_task_manager.task_config import (
+    CLIENT_TIMEOUT_YAML_KEYS,
+    ClientTimeouts,
+    TASK_YAML_KEYS,
+    TaskConfig,
+)
+from ros2run_task_manager.task_constants import (
+    Event,
+    GripState,
+    MissionType,
+    Step,
+)
+from ros2run_task_manager.task_types import MissionOutcome
+
+DEFAULT_NAMESPACE = '/fr5'
+NODE_NAME = 'task_manager_node'
+EXECUTOR_NUM_THREADS = 5  # 콜백 그룹 5개와 맞춤
+
+START_TASK_SERVICE = 'task/start'
+TASK_CONTROL_SERVICE = 'task/control'
+TASK_STATUS_TOPIC = 'task/status'
+
+STATUS_PUBLISH_PERIOD_S = 1.0
+MISSION_START_DELAY_S = 0.01
+
+LATCHED_QOS = QoSProfile(
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
+
+# StartTask 거부 사유 상수 (NOT_IMPLEMENTED는 인터페이스 설계 §4.3 반영 대상)
+REJECT_BUSY = 'BUSY'
+REJECT_UNKNOWN_MISSION = 'UNKNOWN_MISSION'
+REJECT_NOT_IMPLEMENTED = 'NOT_IMPLEMENTED'
+REJECT_GRIPPER_HOLDING = 'GRIPPER_HOLDING'
+REJECT_GRIPPER_UNKNOWN = 'GRIPPER_UNKNOWN'
+REJECT_BAD_PARAM = 'BAD_PARAM'
+
+# TaskControl 응답 사유 상수
+CTRL_UNKNOWN_COMMAND = 'UNKNOWN_COMMAND'
+CTRL_NO_ACTIVE_MISSION = 'NO_ACTIVE_MISSION'
+CTRL_STOP_SERVICE_UNAVAILABLE = 'STOP_SERVICE_UNAVAILABLE'
+
+# 미션 내부 예기치 않은 예외 발생 시 TaskStatus.reason (인터페이스 설계 §4.5 반영 대상)
+REASON_INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+_POSE_NAMES = ('home', 'observe_pick', 'observe_place')
+_POSE_AXES = ('x', 'y', 'z', 'rz')
+_PALLET_OFFSET_PARAM = 'pallet.place_offset'
+_PALLET_HEIGHT_PARAM = 'pallet.block_height'
 
 
-def main(args=None):
-    raise NotImplementedError('task_node는 아직 구현 전입니다. 주석의 할 일을 먼저 확인하세요.')
+class TaskManagerNode(Node):
+    """Coordinate FR5 mission acceptance, execution, soft stop, and status publishing."""
+
+    def __init__(
+        self,
+        *,
+        status_publish_period_s: float = STATUS_PUBLISH_PERIOD_S,
+        **kwargs: Any,
+    ) -> None:
+        """Initialize TaskManagerNode parameters, clients, runner, and ROS interfaces."""
+        period_s = float(status_publish_period_s)
+        if period_s <= 0.0:
+            raise ValueError(
+                f'status_publish_period_s must be > 0, got {status_publish_period_s!r}'
+            )
+
+        kwargs.setdefault('namespace', DEFAULT_NAMESPACE)
+        super().__init__(NODE_NAME, **kwargs)
+
+        self._cfg, self._timeouts = self._load_configs()
+
+        self._state_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._shutting_down = False
+        self._busy = False
+        self._mission_id = 0
+        self._mission_type = 0
+        self._step = int(Step.NONE)
+        self._event = int(Event.PROGRESS)
+        self._reason = ''
+        self._placed_colors: list[str] = []
+        self._placed_marker_ids: list[int] = []
+        self._total = 0
+        self._active_stop: Optional[threading.Event] = None
+        self._active_abort: Optional[threading.Event] = None
+        self._mission_timer: Optional[Any] = None
+
+        self._start_group = MutuallyExclusiveCallbackGroup()
+        self._control_group = MutuallyExclusiveCallbackGroup()
+        self._mission_group = MutuallyExclusiveCallbackGroup()
+        self._client_group = MutuallyExclusiveCallbackGroup()
+        self._status_group = MutuallyExclusiveCallbackGroup()
+
+        self._control = ControlClient(
+            self,
+            self._client_group,
+            self._timeouts,
+            self._send_lock,
+            self._is_stop_requested,
+        )
+        self._perception = PerceptionClient(
+            self,
+            self._client_group,
+            self._timeouts,
+        )
+        self._runner = MissionRunner(
+            self._control,
+            self._perception,
+            self._cfg,
+            on_step=self._on_step,
+            on_placed=self._on_placed,
+        )
+
+        self._status_pub = self.create_publisher(
+            TaskStatus,
+            TASK_STATUS_TOPIC,
+            LATCHED_QOS,
+        )
+        self._start_srv = self.create_service(
+            StartTask,
+            START_TASK_SERVICE,
+            self.on_start_task,
+            callback_group=self._start_group,
+        )
+        self._control_srv = self.create_service(
+            TaskControl,
+            TASK_CONTROL_SERVICE,
+            self.on_task_control,
+            callback_group=self._control_group,
+        )
+        self._status_timer = self.create_timer(
+            period_s,
+            self._on_status_timer,
+            callback_group=self._status_group,
+        )
+
+    def _load_configs(self) -> tuple[TaskConfig, ClientTimeouts]:
+        """Declare required ROS parameters without defaults and validate configs."""
+        declared: dict[str, Parameter] = {}
+
+        for key in sorted(TASK_YAML_KEYS):
+            declared[key] = self.declare_parameter(key, Parameter.Type.DOUBLE)
+        for key in sorted(CLIENT_TIMEOUT_YAML_KEYS):
+            declared[key] = self.declare_parameter(key, Parameter.Type.DOUBLE)
+        for pose_name in _POSE_NAMES:
+            for axis in _POSE_AXES:
+                param_name = f'poses.{pose_name}.{axis}'
+                declared[param_name] = self.declare_parameter(
+                    param_name, Parameter.Type.DOUBLE
+                )
+        declared[_PALLET_OFFSET_PARAM] = self.declare_parameter(
+            _PALLET_OFFSET_PARAM, Parameter.Type.DOUBLE_ARRAY
+        )
+        declared[_PALLET_HEIGHT_PARAM] = self.declare_parameter(
+            _PALLET_HEIGHT_PARAM, Parameter.Type.DOUBLE
+        )
+
+        missing = [
+            name
+            for name, param in declared.items()
+            if param.type_ == Parameter.Type.NOT_SET
+        ]
+        if missing:
+            msg = (
+                'Required task_manager parameters were not provided: '
+                f'{sorted(missing)}'
+            )
+            self.get_logger().error(msg)
+            raise ValueError(msg)
+
+        task_dict: dict[str, Any] = {
+            key: float(declared[key].value) for key in TASK_YAML_KEYS
+        }
+        for pose_name in _POSE_NAMES:
+            task_dict[pose_name] = {
+                axis: float(declared[f'poses.{pose_name}.{axis}'].value)
+                for axis in _POSE_AXES
+            }
+        task_dict['place_offset'] = tuple(
+            float(val) for val in declared[_PALLET_OFFSET_PARAM].value
+        )
+        task_dict['block_height'] = float(
+            declared[_PALLET_HEIGHT_PARAM].value
+        )
+
+        timeout_dict = {
+            key: float(declared[key].value) for key in CLIENT_TIMEOUT_YAML_KEYS
+        }
+
+        try:
+            cfg = TaskConfig.from_dict(task_dict)
+            timeouts = ClientTimeouts.from_dict(timeout_dict)
+        except ValueError as exc:
+            self.get_logger().error(f'Invalid task_manager parameter: {exc}')
+            raise
+
+        return (cfg, timeouts)
+
+    def _is_stop_requested(self) -> bool:
+        """Return whether the active mission has a pending stop request."""
+        with self._state_lock:
+            stop_ev = self._active_stop
+            return bool(stop_ev is not None and stop_ev.is_set())
+
+    def _build_status_msg_locked(self) -> TaskStatus:
+        """Construct a TaskStatus snapshot while holding self._state_lock."""
+        return TaskStatus(
+            mission_id=self._mission_id,
+            mission_type=self._mission_type,
+            step=self._step,
+            event=self._event,
+            reason=self._reason,
+            placed_count=len(self._placed_colors),
+            total=self._total,
+            stamp=self.get_clock().now().to_msg(),
+            placed_colors=list(self._placed_colors),
+            placed_marker_ids=list(self._placed_marker_ids),
+        )
+
+    def _on_status_timer(self) -> None:
+        """Republish the latest TaskStatus at 1 Hz."""
+        with self._state_lock:
+            msg = self._build_status_msg_locked()
+        self._status_pub.publish(msg)
+
+    def _on_step(self, step: Step) -> None:
+        """Update current step to PROGRESS and publish TaskStatus immediately."""
+        with self._state_lock:
+            self._step = int(step)
+            self._event = int(Event.PROGRESS)
+            msg = self._build_status_msg_locked()
+        self._status_pub.publish(msg)
+
+    def _on_placed(self, color: str, marker_id: int) -> None:
+        """Append placed block info and publish TaskStatus immediately."""
+        with self._state_lock:
+            self._placed_colors.append(str(color))
+            self._placed_marker_ids.append(int(marker_id))
+            msg = self._build_status_msg_locked()
+        self._status_pub.publish(msg)
+
+    def on_start_task(
+        self,
+        request: StartTask.Request,
+        response: Optional[StartTask.Response] = None,
+    ) -> StartTask.Response:
+        """Validate StartTask request, initialize mission state, and schedule execution."""
+        if response is None:
+            response = StartTask.Response()
+
+        parsed_param: Optional[tuple[str, int]] = None
+        initial_status: Optional[TaskStatus] = None
+
+        with self._state_lock:
+            if self._busy:
+                response.accepted = False
+                response.message = REJECT_BUSY
+                response.mission_id = 0
+                return response
+
+            try:
+                mission_type = MissionType(int(request.mission_type))
+            except (TypeError, ValueError):
+                response.accepted = False
+                response.message = REJECT_UNKNOWN_MISSION
+                response.mission_id = 0
+                return response
+
+            if mission_type in (MissionType.PALLETIZING, MissionType.MANUAL):
+                response.accepted = False
+                response.message = REJECT_NOT_IMPLEMENTED
+                response.mission_id = 0
+                return response
+
+            if mission_type == MissionType.PLACE_ONE:
+                if self._runner.grip_state == GripState.HOLDING:
+                    response.accepted = False
+                    response.message = REJECT_GRIPPER_HOLDING
+                    response.mission_id = 0
+                    return response
+                if self._runner.grip_state == GripState.UNKNOWN:
+                    response.accepted = False
+                    response.message = REJECT_GRIPPER_UNKNOWN
+                    response.mission_id = 0
+                    return response
+                try:
+                    parsed_param = parse_place_one_param(str(request.param))
+                except ValueError:
+                    response.accepted = False
+                    response.message = REJECT_BAD_PARAM
+                    response.mission_id = 0
+                    return response
+
+            self._mission_id += 1
+            mission_id = self._mission_id
+            stop_ev = threading.Event()
+            abort_ev = threading.Event()
+            if self._shutting_down:
+                stop_ev.set()
+
+            self._busy = True
+            self._active_stop = stop_ev
+            self._active_abort = abort_ev
+            self._mission_type = int(mission_type)
+            self._step = int(Step.NONE)
+            self._event = int(Event.PROGRESS)
+            self._reason = ''
+            self._placed_colors = []
+            self._placed_marker_ids = []
+            self._total = 1 if mission_type == MissionType.PLACE_ONE else 0
+            initial_status = self._build_status_msg_locked()
+
+        self._status_pub.publish(initial_status)
+        self._schedule_mission(
+            mission_id, mission_type, parsed_param, stop_ev, abort_ev
+        )
+
+        response.accepted = True
+        response.message = ''
+        response.mission_id = mission_id
+        return response
+
+    def _schedule_mission(
+        self,
+        mission_id: int,
+        mission_type: MissionType,
+        parsed_param: Optional[tuple[str, int]],
+        stop_ev: threading.Event,
+        abort_ev: threading.Event,
+    ) -> None:
+        """Create a one-shot timer on _mission_group to run the accepted mission."""
+        timer_holder: list[Any] = []
+
+        def _on_mission_timer() -> None:
+            timer = timer_holder[0]
+            timer.cancel()
+            self.destroy_timer(timer)
+            with self._state_lock:
+                if self._mission_timer is timer:
+                    self._mission_timer = None
+            self._execute_mission(
+                mission_id, mission_type, parsed_param, stop_ev, abort_ev
+            )
+
+        with self._state_lock:
+            if self._shutting_down:
+                self._active_stop = None
+                self._active_abort = None
+                self._busy = False
+                return
+            timer = self.create_timer(
+                MISSION_START_DELAY_S,
+                _on_mission_timer,
+                callback_group=self._mission_group,
+            )
+            timer_holder.append(timer)
+            self._mission_timer = timer
+
+    def _execute_mission(
+        self,
+        mission_id: int,
+        mission_type: MissionType,
+        parsed_param: Optional[tuple[str, int]],
+        stop_ev: threading.Event,
+        abort_ev: threading.Event,
+    ) -> None:
+        """Run the accepted mission on _mission_group and publish its terminal status."""
+        try:
+            if mission_type == MissionType.PLACE_ONE:
+                assert parsed_param is not None
+                color, marker_id = parsed_param
+                outcome = self._runner.run_place_one(
+                    color, marker_id, stop_ev, abort_ev
+                )
+            else:
+                outcome = self._runner.run_home(stop_ev, abort_ev)
+        except Exception as exc:
+            self.get_logger().error(
+                f'Mission {mission_id} failed with unexpected exception: {exc}\n'
+                f'{traceback.format_exc()}'
+            )
+            with self._state_lock:
+                current_step = self._step
+            outcome = MissionOutcome(
+                event=Event.ERROR,
+                step=Step(current_step),
+                reason=REASON_INTERNAL_ERROR,
+                detail=str(exc),
+            )
+
+        self._log_outcome(mission_id, outcome)
+
+        with self._state_lock:
+            self._step = int(outcome.step)
+            self._event = int(outcome.event)
+            self._reason = str(outcome.reason)
+            terminal_status = self._build_status_msg_locked()
+
+        self._status_pub.publish(terminal_status)
+
+        with self._state_lock:
+            self._active_stop = None
+            self._active_abort = None
+            self._busy = False
+
+    def _log_outcome(self, mission_id: int, outcome: MissionOutcome) -> None:
+        """Log terminal mission outcome with detail without leaking detail to TaskStatus."""
+        summary = (
+            f'Mission {mission_id} finished: event={outcome.event.name}, '
+            f'step={outcome.step.name}, reason={outcome.reason!r}, '
+            f'detail={outcome.detail!r}'
+        )
+        if outcome.event == Event.DONE:
+            self.get_logger().info(summary)
+        elif outcome.event in (Event.FAILED, Event.STOPPED):
+            self.get_logger().warning(summary)
+        else:
+            self.get_logger().error(summary)
+
+    def on_task_control(
+        self,
+        request: TaskControl.Request,
+        response: Optional[TaskControl.Response] = None,
+    ) -> TaskControl.Response:
+        """Handle STOP/ABORT requests immediately without waiting for Stop response."""
+        if response is None:
+            response = TaskControl.Response()
+
+        cmd = int(request.cmd)
+        if cmd not in (TaskControl.Request.STOP, TaskControl.Request.ABORT):
+            response.accepted = False
+            response.message = CTRL_UNKNOWN_COMMAND
+            return response
+
+        # Stop 응답을 기다리지 않는 이유: state의 TaskControl 타임아웃은 1 s이지만
+        # control의 StopMotion은 최대 3 s까지 걸릴 수 있어 즉시 응답해야 한다.
+        with self._send_lock:
+            with self._state_lock:
+                has_active = self._busy
+                stop_ev = self._active_stop
+                abort_ev = self._active_abort
+            if has_active:
+                if cmd == TaskControl.Request.ABORT and abort_ev is not None:
+                    abort_ev.set()
+                if stop_ev is not None:
+                    stop_ev.set()
+            stop_sent = self._control.send_stop()
+
+        response.accepted = True
+        if not has_active:
+            response.message = CTRL_NO_ACTIVE_MISSION
+        elif not stop_sent:
+            response.message = CTRL_STOP_SERVICE_UNAVAILABLE
+        else:
+            response.message = ''
+        return response
+
+    def request_shutdown(self) -> None:
+        """Stop active mission waits and wake pending client waits before shutdown."""
+        with self._state_lock:
+            self._shutting_down = True
+            stop_ev = self._active_stop
+            timer = self._mission_timer
+            self._mission_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+                self.destroy_timer(timer)
+            except Exception:
+                pass
+        if stop_ev is not None:
+            stop_ev.set()
+        self._control.request_shutdown()
+        self._perception.request_shutdown()
+
+
+def main(args: Optional[list[str]] = None) -> None:
+    """Run TaskManagerNode on a MultiThreadedExecutor."""
+    rclpy.init(args=args)
+    node: Optional[TaskManagerNode] = None
+    executor: Optional[MultiThreadedExecutor] = None
+    try:
+        node = TaskManagerNode()
+        executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
+        executor.add_node(node)
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        # 종료 시 진행 중 미션과 Event.wait 대기 스레드를 먼저 깨워 shutdown 지연을 막는다.
+        if node is not None:
+            node.request_shutdown()
+        if executor is not None:
+            executor.shutdown(timeout_sec=1.0)
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
