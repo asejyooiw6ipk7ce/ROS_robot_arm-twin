@@ -1036,17 +1036,16 @@ def test_service_timeout_validation_rejects_invalid_values(bad_timeout):
 
 def test_t1_unity_place_relays_upstream_accept_and_reject():
     """Verify /fr5/hmi/place relays accepted and rejected /fr5/system/place replies."""
-    # T1 목적: 가짜 system/place의 수락(mission_id 포함)·거부 응답이 그대로 중계됨을 검증.
+    # T1 목적: 가짜 system/place의 수락·거부 응답이 그대로 중계됨을 검증.
     hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=0.5)
     peer_node = Node('test_t1_place_peer')
     captured_requests: list[tuple[str, int]] = []
-    next_reply = {'accepted': True, 'message': 'OK', 'mission_id': 42}
+    next_reply = {'accepted': True, 'message': 'OK'}
 
     def _on_system_place(req, res):
         captured_requests.append((str(req.color), int(req.marker_id)))
         res.accepted = next_reply['accepted']
         res.message = next_reply['message']
-        res.mission_id = next_reply['mission_id']
         return res
 
     peer_node.create_service(PlaceRequest, _fr5_name(SYSTEM_PLACE_SERVICE), _on_system_place)
@@ -1071,11 +1070,9 @@ def test_t1_unity_place_relays_upstream_accept_and_reject():
             res_ok = future_ok.result()
             assert res_ok.accepted is True
             assert res_ok.message == 'OK'
-            assert res_ok.mission_id == 42
 
             next_reply['accepted'] = False
             next_reply['message'] = 'BUSY'
-            next_reply['mission_id'] = 0
 
             future_rej = hmi_place_client.call_async(
                 PlaceRequest.Request(color='BLUE', marker_id=1)
@@ -1084,7 +1081,6 @@ def test_t1_unity_place_relays_upstream_accept_and_reject():
             res_rej = future_rej.result()
             assert res_rej.accepted is False
             assert res_rej.message == 'BUSY'
-            assert res_rej.mission_id == 0
             assert captured_requests == [('RED', 3), ('BLUE', 1)]
     finally:
         peer_node.destroy_node()
@@ -1236,7 +1232,6 @@ def test_t4_missing_upstream_service_returns_unavailable_immediately():
             assert place_elapsed < timeout_s / 2
             assert place_res.accepted is False
             assert place_res.message == ERR_SERVICE_UNAVAILABLE
-            assert place_res.mission_id == 0
 
             t_cmd = time.monotonic()
             cmd_fut = hmi_command_client.call_async(
@@ -1268,7 +1263,6 @@ def test_t5_slow_upstream_times_out_and_clears_pending_requests():
         time.sleep(0.9)
         res.accepted = True
         res.message = 'LATE_PLACE'
-        res.mission_id = 99
         return res
 
     def _slow_command(req, res):
@@ -1319,7 +1313,6 @@ def test_t5_slow_upstream_times_out_and_clears_pending_requests():
             place_res = place_fut.result()
             assert place_res.accepted is False
             assert place_res.message == ERR_SERVICE_TIMEOUT
-            assert place_res.mission_id == 0
             assert len(hmi_node._system_place_client._pending_requests) == 0
 
             cmd_fut = hmi_command_client.call_async(
@@ -1444,7 +1437,6 @@ def test_t6_stop_and_joint_mirroring_proceed_while_place_is_blocked():
             place_res = place_future.result()
             assert place_res.accepted is False
             assert place_res.message == ERR_SERVICE_TIMEOUT
-            assert place_res.mission_id == 0
             assert len(hmi_node._system_place_client._pending_requests) == 0
     finally:
         peer_node.destroy_node()
@@ -1506,7 +1498,6 @@ def test_t7_request_shutdown_unblocks_waiting_place_immediately():
             assert unblock_elapsed < timeout_s / 2
             assert place_res.accepted is False
             assert place_res.message == ERR_SERVICE_FAILED
-            assert place_res.mission_id == 0
             assert len(hmi_node._system_place_client._pending_requests) == 0
     finally:
         peer_node.destroy_node()

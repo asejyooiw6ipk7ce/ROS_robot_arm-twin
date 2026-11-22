@@ -383,7 +383,7 @@ class HmiBridgeNode(Node):
             response = PlaceRequest.Response()
 
         # 색상/마커 존재 여부와 로봇 상태 가드는 state_manager·task_manager가 판정하므로
-        # 브리지 노드는 요청 필드를 그대로 전달하고 수락/거부 사유와 mission_id를 투명하게 중계한다.
+        # 브리지 노드는 요청 필드를 그대로 전달하고 수락/거부 사유를 투명하게 중계한다.
         upstream_req = PlaceRequest.Request(
             color=str(request.color),
             marker_id=int(request.marker_id),
@@ -396,12 +396,10 @@ class HmiBridgeNode(Node):
         if err is not None or upstream_res is None:
             response.accepted = False
             response.message = err or ERR_SERVICE_FAILED
-            response.mission_id = 0
             return response
 
         response.accepted = bool(upstream_res.accepted)
         response.message = str(upstream_res.message)
-        response.mission_id = int(upstream_res.mission_id)
         return response
 
     def on_unity_command(

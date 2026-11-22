@@ -1,6 +1,5 @@
 string color          # DetectedObject3D 색상 상수 중 하나 (RED, GREEN, ...)
 int32 marker_id       # 목표 마커 id (DetectedPallet.marker_id)
 ---
-bool accepted         # 전이표·가드를 통과해 StartTask 수락을 받았는지
-string message        # 거부 사유: BUSY, GRIPPER_HOLDING, GRIPPER_UNKNOWN, BAD_REQUEST 등
-uint32 mission_id     # 수락 시 발급, 거부 시 0
+bool accepted         # state가 전이표·가드를 통과해 접수했는지 (task 수락 여부는 SystemStatus)
+string message        # state 거부 사유 (task 거부 사유는 SystemStatus.message)
