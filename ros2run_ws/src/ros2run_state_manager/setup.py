@@ -14,8 +14,8 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='TODO',
-    maintainer_email='TODO@TODO',
+    maintainer='changmin',
+    maintainer_email='changminc@gmail.com',
     description='시스템 상태 전이와 명령 가드를 관리하는 노드',
     license='TODO: License declaration',
     extras_require={

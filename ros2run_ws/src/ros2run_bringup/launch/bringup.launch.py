@@ -82,7 +82,7 @@ def _launch_setup(context: LaunchContext) -> list:
     브링업 대상 노드를 결정하고 ROS 2 그래프에 이미 실행 중인 노드는 건너뛴다.
 
     무엇을/왜: use_mock·use_mock_control·use_mock_perception 인자에 따라 제어·인식 Mock
-    노드와 자세·팔레트 YAML을 선택해 task_manager_node와 함께 기동한다.
+    노드와 자세·팔레트 YAML을 선택해 task_manager_node·state_manager_node와 함께 기동한다.
     인자:
         context: 런치 인자 값을 해석하기 위한 LaunchContext.
     반환:
@@ -110,9 +110,11 @@ def _launch_setup(context: LaunchContext) -> list:
     mock_scene_file = LaunchConfiguration('mock_scene_file').perform(context)
 
     bringup_share = get_package_share_directory('ros2run_bringup')
+    state_share = get_package_share_directory('ros2run_state_manager')
     task_share = get_package_share_directory('ros2run_task_manager')
 
     safety_yaml = os.path.join(bringup_share, 'config', 'safety.yaml')
+    state_yaml = os.path.join(state_share, 'config', 'state.yaml')
     task_yaml = os.path.join(task_share, 'config', 'task.yaml')
 
     # Mock 제어 사용 시 가짜 자세·팔레트 YAML을 쓰고, 실기 제어 시 실제 티칭 YAML을 쓴다.
@@ -184,6 +186,18 @@ def _launch_setup(context: LaunchContext) -> list:
             ),
         ),
         (
+            _format_fqn(namespace, 'state_manager_node'),
+            Node(
+                package='ros2run_state_manager',
+                executable='state_node',
+                name='state_manager_node',
+                namespace=namespace,
+                output='screen',
+                # Mock 제어 시 /nonrt_state_data가 없으므로 로봇 상태 감시를 비활성화한다.
+                parameters=[state_yaml, {'enable_robot_monitor': not use_mock_control}],
+            ),
+        ),
+        (
             _format_fqn(namespace, 'hmi_bridge_node'),
             Node(
                 package='ros2run_hmi_bridge',
@@ -212,7 +226,7 @@ def _launch_setup(context: LaunchContext) -> list:
 
 
 def generate_launch_description() -> LaunchDescription:
-    """제어·인식(Mock 전환 포함)·태스크·HMI 브리지 노드의 통합 LaunchDescription을 생성한다."""
+    """제어·인식(Mock 전환 포함)·태스크·상태 관리자·HMI 브리지 노드의 통합 LaunchDescription을 생성한다."""
     default_mock_scene = os.path.join(
         get_package_share_directory('ros2run_task_manager'),
         'config',

@@ -4,7 +4,7 @@
   <name>ros2run_state_manager</name>
   <version>0.0.0</version>
   <description>시스템 상태 전이와 명령 가드를 관리하는 노드</description>
-  <maintainer email="TODO@TODO">TODO</maintainer>
+  <maintainer email="changminc@gmail.com">changmin</maintainer>
   <license>TODO: License declaration</license>
 
   <depend>fairino_msgs</depend>

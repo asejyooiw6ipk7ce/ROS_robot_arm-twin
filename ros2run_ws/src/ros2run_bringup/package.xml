@@ -15,6 +15,7 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>ros2run_control</exec_depend>
   <exec_depend>ros2run_hmi_bridge</exec_depend>
+  <exec_depend>ros2run_state_manager</exec_depend>
   <exec_depend>ros2run_task_manager</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
