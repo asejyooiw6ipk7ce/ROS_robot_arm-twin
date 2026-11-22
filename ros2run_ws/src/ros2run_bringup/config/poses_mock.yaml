@@ -1,0 +1,7 @@
+# Mock 전용. 실기에서 쓰지 않는다.
+/**:
+  ros__parameters:
+    poses:
+      home:          {x: 300.0, y: 0.0,    z: 300.0, rz: 0.0}
+      observe_pick:  {x: 400.0, y: -200.0, z: 400.0, rz: 0.0}
+      observe_place: {x: 400.0, y: 200.0,  z: 400.0, rz: 0.0}

@@ -65,8 +65,29 @@ def _find_running_nodes(target_fqns: Iterable[str], timeout_s: float) -> set[str
     return found
 
 
+def _parse_bool(raw: str, arg_name: str) -> bool:
+    """문자열 런치 인자를 불리언 값으로 변환한다."""
+    val = raw.strip().lower()
+    if val in ('true', '1', 'yes'):
+        return True
+    if val in ('false', '0', 'no'):
+        return False
+    raise ValueError(
+        f'{arg_name} must be boolean (true/false), got {raw!r}'
+    )
+
+
 def _launch_setup(context: LaunchContext) -> list:
-    """Resolve bringup nodes and skip any node already active on the ROS 2 graph."""
+    """
+    브링업 대상 노드를 결정하고 ROS 2 그래프에 이미 실행 중인 노드는 건너뛴다.
+
+    무엇을/왜: use_mock·use_mock_control·use_mock_perception 인자에 따라 제어·인식 Mock
+    노드와 자세·팔레트 YAML을 선택해 task_manager_node와 함께 기동한다.
+    인자:
+        context: 런치 인자 값을 해석하기 위한 LaunchContext.
+    반환:
+        기동할 Node 액션 또는 중복 건너뛰기 LogInfo 액션 목록.
+    """
     namespace = LaunchConfiguration('namespace').perform(context)
     timeout_raw = LaunchConfiguration('node_check_timeout_s').perform(context)
     timeout_s = float(timeout_raw)
@@ -75,19 +96,54 @@ def _launch_setup(context: LaunchContext) -> list:
             f'node_check_timeout_s must be finite and >= 0, got {timeout_raw!r}'
         )
 
-    safety_yaml = os.path.join(
-        get_package_share_directory('ros2run_bringup'),
-        'config',
-        'safety.yaml',
+    use_mock = _parse_bool(
+        LaunchConfiguration('use_mock').perform(context), 'use_mock'
     )
-    control_yaml = os.path.join(
-        get_package_share_directory('ros2run_control'),
-        'config',
-        'control.yaml',
+    use_mock_control = use_mock or _parse_bool(
+        LaunchConfiguration('use_mock_control').perform(context),
+        'use_mock_control',
     )
+    use_mock_perception = use_mock or _parse_bool(
+        LaunchConfiguration('use_mock_perception').perform(context),
+        'use_mock_perception',
+    )
+    mock_scene_file = LaunchConfiguration('mock_scene_file').perform(context)
 
-    managed_nodes = [
-        (
+    bringup_share = get_package_share_directory('ros2run_bringup')
+    task_share = get_package_share_directory('ros2run_task_manager')
+
+    safety_yaml = os.path.join(bringup_share, 'config', 'safety.yaml')
+    task_yaml = os.path.join(task_share, 'config', 'task.yaml')
+
+    # Mock 제어 사용 시 가짜 자세·팔레트 YAML을 쓰고, 실기 제어 시 실제 티칭 YAML을 쓴다.
+    if use_mock_control:
+        mock_control_yaml = os.path.join(
+            task_share, 'config', 'mock_control.yaml'
+        )
+        poses_yaml = os.path.join(bringup_share, 'config', 'poses_mock.yaml')
+        pallets_yaml = os.path.join(
+            bringup_share, 'config', 'pallets_mock.yaml'
+        )
+        control_entry = (
+            _format_fqn(namespace, 'mock_control_node'),
+            Node(
+                package='ros2run_task_manager',
+                executable='mock_control_node',
+                name='mock_control_node',
+                namespace=namespace,
+                output='screen',
+                parameters=[safety_yaml, mock_control_yaml],
+            ),
+        )
+    else:
+        control_yaml = os.path.join(
+            get_package_share_directory('ros2run_control'),
+            'config',
+            'control.yaml',
+        )
+        poses_yaml = os.path.join(bringup_share, 'config', 'poses.yaml')
+        pallets_yaml = os.path.join(bringup_share, 'config', 'pallets.yaml')
+        control_entry = (
             _format_fqn(namespace, 'control_node'),
             Node(
                 package='ros2run_control',
@@ -96,6 +152,35 @@ def _launch_setup(context: LaunchContext) -> list:
                 namespace=namespace,
                 output='screen',
                 parameters=[safety_yaml, control_yaml],
+            ),
+        )
+
+    managed_nodes = [control_entry]
+
+    # 실제 perception 노드는 아직 launch에 없으므로 use_mock_perception이 true일 때만 띄운다.
+    if use_mock_perception:
+        managed_nodes.append((
+            _format_fqn(namespace, 'mock_perception_node'),
+            Node(
+                package='ros2run_task_manager',
+                executable='mock_perception_node',
+                name='mock_perception_node',
+                namespace=namespace,
+                output='screen',
+                parameters=[{'scene_file': mock_scene_file}],
+            ),
+        ))
+
+    managed_nodes.extend([
+        (
+            _format_fqn(namespace, 'task_manager_node'),
+            Node(
+                package='ros2run_task_manager',
+                executable='task_node',
+                name='task_manager_node',
+                namespace=namespace,
+                output='screen',
+                parameters=[task_yaml, poses_yaml, pallets_yaml],
             ),
         ),
         (
@@ -108,7 +193,7 @@ def _launch_setup(context: LaunchContext) -> list:
                 output='screen',
             ),
         ),
-    ]
+    ])
 
     running = _find_running_nodes(
         (fqn for fqn, _action in managed_nodes),
@@ -127,7 +212,12 @@ def _launch_setup(context: LaunchContext) -> list:
 
 
 def generate_launch_description() -> LaunchDescription:
-    """Build integrated LaunchDescription for control_node and hmi_bridge_node."""
+    """제어·인식(Mock 전환 포함)·태스크·HMI 브리지 노드의 통합 LaunchDescription을 생성한다."""
+    default_mock_scene = os.path.join(
+        get_package_share_directory('ros2run_task_manager'),
+        'config',
+        'mock_scene.yaml',
+    )
     return LaunchDescription([
         DeclareLaunchArgument(
             'namespace',
@@ -138,6 +228,26 @@ def generate_launch_description() -> LaunchDescription:
             'node_check_timeout_s',
             default_value=str(DEFAULT_CHECK_TIMEOUT_S),
             description='Seconds to poll the ROS 2 graph for already-running nodes.',
+        ),
+        DeclareLaunchArgument(
+            'use_mock',
+            default_value='false',
+            description='Run both mock_control_node and mock_perception_node.',
+        ),
+        DeclareLaunchArgument(
+            'use_mock_control',
+            default_value='false',
+            description='Use mock_control_node and mock pose/pallet YAML instead of control_node.',
+        ),
+        DeclareLaunchArgument(
+            'use_mock_perception',
+            default_value='false',
+            description='Launch mock_perception_node using mock_scene_file.',
+        ),
+        DeclareLaunchArgument(
+            'mock_scene_file',
+            default_value=default_mock_scene,
+            description='Path to scene YAML loaded by mock_perception_node.',
         ),
         OpaqueFunction(function=_launch_setup),
     ])

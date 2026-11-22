@@ -1,0 +1,6 @@
+# Mock 전용. 실기에서 쓰지 않는다.
+/**:
+  ros__parameters:
+    pallet:
+      place_offset: [40.0, 0.0]
+      block_height: 25.0
