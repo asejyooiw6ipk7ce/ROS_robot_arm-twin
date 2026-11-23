@@ -25,6 +25,7 @@ setup(
     entry_points={
         'console_scripts': [
             'hmi_bridge_node = ros2run_hmi_bridge.hmi_bridge_node:main',
+            'test_cli = ros2run_hmi_bridge.hmi_cli:main',
         ],
     },
 )
