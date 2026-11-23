@@ -1,0 +1,9 @@
+# [임시] 실기 시험(④~⑦단계)용 고정 장면 (base_link, mm, deg)
+# 블록 z = 블록 윗면 실측(5.357 mm, 집기 책상 약 -19.643 mm), 마커 z = 놓기 책상 면 실측(-20.000 mm)
+# 파지 z = 5.357 - 10.0 = -4.643 >= z_min(-15.0), 1층 놓기 z = -20.0 + 25.0 - 10.0 + 2.0 = -3.000 >= z_min(-15.0)
+blocks:
+  - {color: RED,  x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+  - {color: BLUE, x: -497.369, y: -21.864,  z: 5.357, theta: 0.0, confidence: 0.90}
+pallets:
+  - {color: RED,  marker_id: 1, x: 53.033,  y: -504.876, z: -20.000, theta: 0.0}
+  - {color: BLUE, marker_id: 2, x: -86.967, y: -504.876, z: -20.000, theta: 0.0}
