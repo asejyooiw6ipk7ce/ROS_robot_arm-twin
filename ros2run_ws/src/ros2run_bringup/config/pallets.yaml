@@ -3,6 +3,8 @@
 /**:
   ros__parameters:
     pallet:
-      slot_offsets: [.nan, .nan, .nan, .nan, .nan, .nan, .nan, .nan]  # 마커 아래(−y) 2×2 칸 [dx,dy]×4, 마커를 가리지 않는 위치. 칸 간격은 그리퍼 열림 폭·손가락 두께 실측 후
+      # [임시] 50x50mm 마커 기준 마커 아래(-y) 2x2 칸 [dx,dy]x4
+      # 1행 y=-60mm(마커 하단 -25mm 대비 블록 끝 -47.5mm, 여백 22.5mm), 양축 간격 60mm(그리퍼 충돌 한계 48mm 대비 여유 12mm)
+      slot_offsets: [-30.0, -60.0, 30.0, -60.0, -30.0, -120.0, 30.0, -120.0]
       layers: 2
       block_height: 25.0

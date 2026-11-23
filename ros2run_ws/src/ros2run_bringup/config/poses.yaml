@@ -4,6 +4,6 @@
 /**:
   ros__parameters:
     poses:
-      home:          {x: .nan, y: .nan, z: .nan, rz: .nan}
-      observe_pick:  {x: .nan, y: .nan, z: .nan, rz: .nan}
-      observe_place: {x: .nan, y: .nan, z: .nan, rz: .nan}
+      home:          {x: -497.329, y: -101.865, z: 327.078, rz: 90.0}  # [임시] task 테스트용 홈 포인트
+      observe_pick:  {x: -510.878, y: -98.287, z: 389.446, rz: 89.639}  # [임시] task 테스트용 블록 관측 포인트
+      observe_place: {x: 51.253, y: -517.869, z: 388.609, rz: 174.404}  # [임시] task 테스트용 배치 관측 포인트

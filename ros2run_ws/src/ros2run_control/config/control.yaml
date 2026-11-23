@@ -13,7 +13,7 @@
     # FairinoCommander: 좌표계 번호 및 초기 전역 속도(%)
     tool_id: 1  # 실기 그리퍼 TCP(tool_num=1)
     user_id: 0
-    global_speed: 10
+    global_speed: 20
 
     # Gripper.srv: 그리퍼 인덱스 및 pos=0일 때 사용할 기본 열림/닫힘 위치(%)
     gripper_index: 1

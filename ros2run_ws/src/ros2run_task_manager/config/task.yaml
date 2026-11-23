@@ -5,13 +5,13 @@
   ros__parameters:
     travel_z: 100.0         # [임시] 실측 후 조정
     grasp_depth: 10.0       # [임시] 실측 후 조정
-    release_clearance: 2.0  # [임시] 실측 후 조정
-    rz_offset: 0.0          # [임시] 실측 후 조정
+    release_clearance: 0.5  # [임시] 실측 후 조정 (놓기 시 달라붙음·밀림 방지)
+    rz_offset: 90.0          # [임시] 실측 후 조정
     min_confidence: 0.5     # [임시] 실측 후 조정
     max_retries: 3          # [임시] 실측 후 조정
-    speed_j: 30.0           # [임시] 실측 후 조정
-    speed_l: 30.0           # [임시] 실측 후 조정
-    speed_home: 10.0        # [임시] 실측 후 조정
+    speed_j: 50.0           # [임시] 실측 후 조정 (global_speed 20% 기준 실효 10.0%)
+    speed_l: 30.0           # [임시] 실측 후 조정 (global_speed 20% 기준 실효 6.0%)
+    speed_home: 30.0        # [임시] 실측 후 조정 (global_speed 20% 기준 실효 6.0%)
     timeout_j_s: 65.0       # [임시] 실측 후 조정
     timeout_l_s: 65.0       # [임시] 실측 후 조정
     timeout_home_s: 65.0    # [임시] 실측 후 조정
