@@ -989,7 +989,7 @@ def test_ros_hmi_scene_transient_local_delivers_to_late_subscriber():
 
 
 # =============================================================================
-# [3. Unity 명령 중계 테스트] /fr5/hmi/place, /fr5/hmi/command(STOP) 동기 중계
+# [3. Unity 명령 중계 테스트] /fr5/hmi/place, /fr5/hmi/command(START·STOP·HOME·RESET) 동기 중계
 # =============================================================================
 
 
@@ -1147,9 +1147,76 @@ def test_t2_unity_command_stop_normalizes_param_and_relays_response():
         hmi_node.destroy_node()
 
 
-def test_t3_unity_command_rejects_non_stop_without_calling_upstream():
-    """Verify non-STOP commands return UNSUPPORTED_COMMAND without invoking upstream."""
-    # T3 목적: START/HOME/RESET/MANUAL 등은 상위 system/command 호출 없이 차단됨을 검증.
+@pytest.mark.parametrize(
+    'cmd',
+    [
+        SystemCommand.Request.START,
+        SystemCommand.Request.HOME,
+        SystemCommand.Request.RESET,
+    ],
+)
+def test_t2b_unity_command_relays_start_home_reset_with_cleared_param(cmd):
+    """START·HOME·RESET 명령을 param=''으로 정규화해 중계하고 응답을 그대로 반환하는지 검증한다."""
+    # T2b 목적: 허용 집합(START·HOME·RESET) 명령이 받은 cmd 그대로 상위에 전달되고
+    # param='' 정규화 및 state_manager의 수락·거부 응답 중계가 동작함을 검증한다.
+    hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=0.5)
+    peer_node = Node(f'test_t2b_command_peer_{cmd}')
+    captured_requests: list[tuple[int, str]] = []
+    next_reply = {'accepted': True, 'message': 'ACCEPTED'}
+
+    def _on_system_command(req, res):
+        captured_requests.append((int(req.cmd), str(req.param)))
+        res.accepted = next_reply['accepted']
+        res.message = next_reply['message']
+        return res
+
+    peer_node.create_service(
+        SystemCommand,
+        _fr5_name(SYSTEM_COMMAND_SERVICE),
+        _on_system_command,
+    )
+    hmi_command_client = peer_node.create_client(SystemCommand, _fr5_name(HMI_COMMAND_SERVICE))
+
+    hmi_executor = MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS)
+    hmi_executor.add_node(hmi_node)
+    peer_executor = SingleThreadedExecutor()
+    peer_executor.add_node(peer_node)
+
+    try:
+        with (
+            _spinning(hmi_executor, on_shutdown=hmi_node.request_shutdown),
+            _spinning(peer_executor),
+        ):
+            _wait_ready(hmi_command_client, hmi_node._system_command_client)
+
+            fut_ok = hmi_command_client.call_async(
+                SystemCommand.Request(cmd=cmd, param='ignored')
+            )
+            assert _wait_future(fut_ok)
+            res_ok = fut_ok.result()
+            assert res_ok.accepted is True
+            assert res_ok.message == 'ACCEPTED'
+
+            next_reply['accepted'] = False
+            next_reply['message'] = 'INVALID_STATE'
+
+            fut_rej = hmi_command_client.call_async(
+                SystemCommand.Request(cmd=cmd, param='{"x": 1}')
+            )
+            assert _wait_future(fut_rej)
+            res_rej = fut_rej.result()
+            assert res_rej.accepted is False
+            assert res_rej.message == 'INVALID_STATE'
+            assert captured_requests == [(cmd, ''), (cmd, '')]
+    finally:
+        peer_node.destroy_node()
+        hmi_node.destroy_node()
+
+
+def test_t3_unity_command_rejects_unsupported_without_calling_upstream():
+    """MANUAL과 미정의 명령이 상위 호출 없이 UNSUPPORTED_COMMAND로 거부되는지 검증한다."""
+    # T3 목적: 미구현인 MANUAL(7)과 정의 밖 cmd 값이 상위 system/command 호출 없이
+    # UNSUPPORTED_COMMAND로 거부됨을 검증한다.
     hmi_node = HmiBridgeNode(scene_publish_period_s=60.0, service_timeout_s=0.5)
     peer_node = Node('test_t3_reject_peer')
     upstream_calls: list[tuple[int, str]] = []
@@ -1180,9 +1247,6 @@ def test_t3_unity_command_rejects_non_stop_without_calling_upstream():
             _wait_ready(hmi_command_client, hmi_node._system_command_client)
 
             for unsupported_cmd in (
-                SystemCommand.Request.START,
-                SystemCommand.Request.HOME,
-                SystemCommand.Request.RESET,
                 SystemCommand.Request.MANUAL,
                 99,
             ):

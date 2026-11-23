@@ -68,6 +68,15 @@ ERR_SERVICE_TIMEOUT = 'TIMEOUT'
 ERR_SERVICE_FAILED = 'SERVICE_CALL_FAILED'
 ERR_UNSUPPORTED_COMMAND = 'UNSUPPORTED_COMMAND'
 
+# Unity(/fr5/hmi/command)에서 상위로 중계를 허용하는 SystemCommand 집합.
+# MANUAL은 state_manager·task_manager 모두 미구현이므로 제외하고 거부 유지한다.
+UNITY_ALLOWED_COMMANDS: frozenset[int] = frozenset({
+    SystemCommand.Request.START,
+    SystemCommand.Request.STOP,
+    SystemCommand.Request.HOME,
+    SystemCommand.Request.RESET,
+})
+
 # 지연 합류 구독자(Unity/ROS-TCP-Endpoint 등)도 직전 상태를 즉시 받도록 래치 QoS 적용.
 LATCHED_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
@@ -171,13 +180,13 @@ class HmiBridgeNode(Node):
     # 2. 씬 병합/발행: /fr5/perception/scene + /fr5/task/status -> /fr5/hmi/scene (변경 즉시 + 1 Hz)
     # 3. 시스템 상태 캐싱: /fr5/system/status 내부 보관 (Unity는 직접 구독하므로 중계 생략)
     # 4. Unity 명령 중계: /fr5/hmi/place -> /fr5/system/place,
-    #    /fr5/hmi/command -> /fr5/system/command
-    #    (Unity STOP은 소프트 스탑이며 안전 정지는 물리 E-Stop이 담당)
+    #    /fr5/hmi/command(START·STOP·HOME·RESET) -> /fr5/system/command
+    #    (MANUAL 등 미지원 명령은 거부, Unity STOP은 소프트 스탑이며 안전 정지는 물리 E-Stop이 담당)
     # - 실행기 모델: MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS) +
     #   MutuallyExclusiveCallbackGroup 4개 (control_node.py와 동일한 패턴):
     #   * _mirror_group: 구독 4개 + 1 Hz 씬 타이머 (직렬 실행 -> 씬/관절 상태 락 불필요)
     #   * _place_group: hmi/place 서비스 (요청 직렬 처리, 연타 시 스레드 1개만 점유)
-    #   * _stop_group: hmi/command 서비스 (Place 대기 중에도 별도 스레드에서 STOP 처리)
+    #   * _stop_group: hmi/command 서비스 (Place 대기 중에도 별도 스레드에서 STOP 등 명령 처리)
     #   * _client_group: system/place, system/command 클라이언트 (응답 수신과 대기 분리)
     # - 서비스 콜백은 _mirror_group 상태를 읽거나 쓰지 않아 추가 락이 필요 없다.
 
@@ -407,24 +416,26 @@ class HmiBridgeNode(Node):
         request: SystemCommand.Request,
         response: Optional[SystemCommand.Response] = None,
     ) -> SystemCommand.Response:
-        """Relay Unity STOP command to /fr5/system/command synchronously."""
+        """Unity의 허용 SystemCommand(START·STOP·HOME·RESET)를 /fr5/system/command로 동기 중계한다."""
         if response is None:
             response = SystemCommand.Response()
 
+        # 허용 집합(START·STOP·HOME·RESET)만 중계하고 MANUAL 등 미지원 명령은 거부한다.
+        # 상태 전이·가드 판단은 state_manager가 담당하며 브리지는 응답만 그대로 중계한다.
         # Unity STOP은 소프트 스탑이며 안전 정지는 물리 E-Stop이 담당한다.
-        # Unity 경로에서는 STOP만 허용하고 START/HOME/RESET/MANUAL 등은 거부한다.
         cmd = int(request.cmd)
-        if cmd != SystemCommand.Request.STOP:
+        if cmd not in UNITY_ALLOWED_COMMANDS:
             self.get_logger().warning(
-                f'Rejecting unsupported Unity command cmd={cmd}; only STOP is allowed'
+                f'Rejecting unsupported Unity command cmd={cmd}; '
+                'allowed commands are START, STOP, HOME, RESET'
             )
             response.accepted = False
             response.message = ERR_UNSUPPORTED_COMMAND
             return response
 
-        # STOP은 추가 파라미터를 쓰지 않으므로 param을 빈 문자열로 정규화해 전달한다.
+        # param은 MANUAL 전용 필드이므로 허용 명령 중계 시 빈 문자열로 정규화해 전달한다.
         upstream_req = SystemCommand.Request(
-            cmd=SystemCommand.Request.STOP,
+            cmd=cmd,
             param='',
         )
         upstream_res, err = self._call_service(
