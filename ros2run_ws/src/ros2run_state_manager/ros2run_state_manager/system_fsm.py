@@ -393,7 +393,9 @@ class SystemFsm:
             reason: 실패 또는 오류 사유 문자열.
 
         부작용:
-            미션당 한 번만 last_event·message를 갱신하고 RUNNING/HOMING이면 IDLE 또는 ERROR로 전이한다.
+            E_STOP·ERROR 상태에서는 기존 상태와 원인 이벤트(last_event·message)를 유지하고
+            종료 이벤트를 무시한다. 그 외 상태에서는 미션당 한 번만 last_event·message를
+            갱신하고 RUNNING/HOMING이면 IDLE 또는 ERROR로 전이한다.
         """
         if event not in _TERMINAL_EVENT_UPDATES:
             return
@@ -407,6 +409,19 @@ class SystemFsm:
         if self._handled_mission_id == int(mission_id):
             return
         self._handled_mission_id = int(mission_id)
+
+        if self._state in (SystemState.E_STOP, SystemState.ERROR):
+            # 간섭·오류로 이미 전이한 상태의 원인 이벤트(*_DETECTED, TASK_ERROR)를
+            # Unity가 계속 볼 수 있도록 last_event·message·상태를 유지한다.
+            _LOGGER.info(
+                '종료 이벤트 무시(mission_id=%s, event=%s, reason=%s, state=%s): '
+                '기존 상태·원인 이벤트 유지',
+                mission_id,
+                TaskEvent(event).name,
+                reason,
+                self._state.name,
+            )
+            return
 
         if self._state == SystemState.HOMING and event == TaskEvent.FAILED:
             _LOGGER.warning(

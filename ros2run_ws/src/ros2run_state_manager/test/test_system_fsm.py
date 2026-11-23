@@ -13,6 +13,7 @@ from ros2run_state_manager.state_constants import (
     EVT_MISSION_DONE,
     EVT_MISSION_FAILED,
     EVT_MISSION_STARTED,
+    EVT_MISSION_STOPPED,
     EVT_STOP_REQUESTED,
     EVT_TASK_ERROR,
     MissionType,
@@ -263,3 +264,39 @@ def test_reused_mission_id_after_task_restart_handles_done():
     fsm.on_task_status(mission_id=1, event=TaskEvent.DONE, reason='')
     assert fsm.state == SystemState.IDLE
     assert fsm.last_event == EVT_MISSION_DONE
+
+
+def test_task_stopped_preserves_cause_event_in_estop_and_error():
+    """E_STOP·ERROR 상태에서는 STOPPED 보고가 원인 이벤트를 덮어쓰지 않고 IDLE에서만 갱신한다."""
+    # 1) E_STOP 전이 뒤 STOPPED 보고 도착 시 ESTOP_DETECTED 유지
+    fsm_estop = SystemFsm()
+    req1 = fsm_estop.handle_command(SystemCmd.START, RobotCondition.OK, task_ready=True).start
+    assert req1 is not None
+    fsm_estop.on_start_response(req1.request_id, accepted=True, message='', mission_id=1)
+    assert fsm_estop.on_robot_condition(RobotCondition.ESTOP) == TaskControlCmd.ABORT
+    fsm_estop.on_task_status(mission_id=1, event=TaskEvent.STOPPED, reason='ESTOP')
+    assert fsm_estop.state == SystemState.E_STOP
+    assert fsm_estop.last_event == EVT_ESTOP_DETECTED
+    assert fsm_estop.message == ''
+
+    # 2) LINK_LOST ERROR 전이 뒤 STOPPED 보고 도착 시 LINK_LOST_DETECTED 유지
+    fsm_err = SystemFsm()
+    req2 = fsm_err.handle_command(SystemCmd.START, RobotCondition.OK, task_ready=True).start
+    assert req2 is not None
+    fsm_err.on_start_response(req2.request_id, accepted=True, message='', mission_id=1)
+    assert fsm_err.on_robot_condition(RobotCondition.LINK_LOST) == TaskControlCmd.ABORT
+    fsm_err.on_task_status(mission_id=1, event=TaskEvent.STOPPED, reason='')
+    assert fsm_err.state == SystemState.ERROR
+    assert fsm_err.error_code == ERR_LINK_LOST
+    assert fsm_err.last_event == EVT_LINK_LOST_DETECTED
+
+    # 3) STOP 명령으로 IDLE 전이 뒤 STOPPED 보고 도착 시 MISSION_STOPPED 갱신 유지
+    fsm_stop = SystemFsm()
+    req3 = fsm_stop.handle_command(SystemCmd.START, RobotCondition.OK, task_ready=True).start
+    assert req3 is not None
+    fsm_stop.on_start_response(req3.request_id, accepted=True, message='', mission_id=1)
+    stop_res = fsm_stop.handle_command(SystemCmd.STOP, RobotCondition.OK, task_ready=True)
+    assert stop_res.accepted is True
+    fsm_stop.on_task_status(mission_id=1, event=TaskEvent.STOPPED, reason='')
+    assert fsm_stop.state == SystemState.IDLE
+    assert fsm_stop.last_event == EVT_MISSION_STOPPED
