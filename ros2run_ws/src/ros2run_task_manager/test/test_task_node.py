@@ -20,7 +20,12 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from ros2run_interfaces.msg import DetectedObject3D, DetectedPallet, TaskStatus
+from ros2run_interfaces.msg import (
+    DetectedObject3D,
+    DetectedPallet,
+    TaskStatus,
+    TaskTarget,
+)
 from ros2run_interfaces.srv import (
     Detect,
     Gripper,
@@ -52,6 +57,7 @@ from ros2run_task_manager.task_node import (
     START_TASK_SERVICE,
     TASK_CONTROL_SERVICE,
     TASK_STATUS_TOPIC,
+    TASK_TARGET_TOPIC,
     TaskManagerNode,
 )
 
@@ -808,3 +814,61 @@ def test_palletizing_accepted_updates_total_and_finishes_done():
         assert done_msg.placed_count == 2
         assert list(done_msg.placed_colors) == ['RED', 'BLUE']
         assert list(done_msg.placed_marker_ids) == [1, 2]
+
+
+def test_n12_mission_publishes_task_target_with_mission_id():
+    """미션 실행 중 /fr5/task/target에 현재 mission_id가 담긴 TaskTarget이 발행된다."""
+    with _running_task_node('n12') as (
+        task_node,
+        _servers,
+        peer,
+        col,
+        start_cli,
+        _ctrl,
+    ):
+        targets: list[TaskTarget] = []
+        target_cond = threading.Condition()
+
+        def _on_target(msg: TaskTarget) -> None:
+            with target_cond:
+                targets.append(msg)
+                target_cond.notify_all()
+
+        sub_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=20,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        peer.create_subscription(
+            TaskTarget,
+            _fr5_name(TASK_TARGET_TOPIC),
+            _on_target,
+            sub_qos,
+        )
+        deadline = time.monotonic() + 3.0
+        while (
+            time.monotonic() < deadline
+            and task_node._target_pub.get_subscription_count() < 1
+        ):
+            time.sleep(0.02)
+        assert task_node._target_pub.get_subscription_count() >= 1
+
+        res = _call_start(start_cli, StartTask.Request.HOME)
+        assert res.accepted is True
+        assert res.mission_id == 1
+
+        col.wait_for(
+            lambda m: m.mission_id == 1 and m.event == TaskStatus.EV_DONE
+        )
+        with target_cond:
+            ok = target_cond.wait_for(
+                lambda: len(targets) >= 2,
+                timeout=3.0,
+            )
+            assert ok
+            snapshot = list(targets)
+
+        assert all(msg.mission_id == 1 for msg in snapshot)
+        assert snapshot[0].active is True
+        assert snapshot[-1].active is False
