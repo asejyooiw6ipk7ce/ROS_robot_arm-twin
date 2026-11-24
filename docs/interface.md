@@ -129,8 +129,35 @@
 - [ ] Unity 로그 형식: `.jsonl` (필드 합의 필요 여부: ____)
 - [ ] 측정 기록 양식 (`data/measurements/`): ____
 
+## 11-1. 입고(Inbound) 인터페이스 ✅ (2026-11-25 확정, 정의: `ros2run_ws/src/ros2run_interfaces`)
+
+**결정 사항**
+- 경유점 형식: **직교 좌표** `(x,y,z,rz,mode,speed)` — `MoveTo`와 같은 의미, rx/ry는 control YAML 고정값. Unity가 FK로 변환해 보낸다.
+- 경로 실행 요청 경로: **Unity → task_manager → control**. Unity는 계획만 하고 상태머신·실패 처리·E-Stop은 ROS에 둔다.
+- 선반: 1열 3층 3칸, 칸 ID `S-1`~`S-3`(숫자=층), 칸당 capacity 3. 품목: SKU-001/002/003(빨강/파랑/초록).
+
+**흐름과 인터페이스**
+| 단계 | 방향 | 이름 | 타입 |
+|---|---|---|---|
+| 입고 요청 | Unity → hmi_bridge | `hmi/place` | `PlaceRequest` (sku, slot_id 추가) |
+| 미션 시작 | state_manager → task_manager | `task/start` | `StartTask` PLACE_ONE, param `{"sku","slot_id"}` |
+| 주문 생성·검증 | task_manager → inventory | `inbound/create` | `CreateInbound` |
+| 경로 계산 요청 | task_manager → Unity | `hmi/plan_request` (토픽) | `PlanRequest` |
+| 경로 제출 | Unity → hmi_bridge → task_manager | `hmi/submit_path` → `task/submit_path` | `SubmitPath` (`Waypoint[]`) |
+| 경로 실행 | task_manager → control | `/fr5/control/execute_path` | `ExecutePath` |
+| 결과 반영 | task_manager → inventory | `inbound/complete` | `CompleteInbound` (성공 시에만 qty+1) |
+| 재고 발행 | inventory → hmi_bridge → Unity | `inventory/state` → `hmi/inventory` (토픽) | `InventoryState` |
+| 재고 조회 | Unity → hmi_bridge → inventory | `hmi/inventory_get` → `inventory/get` | `GetInventory` |
+
+**입고 미션 단계**: OBSERVE → DETECT → APPROACH → GRASP → RETREAT → OBSERVE_SHELF(10) → WAIT_PATH(11) → PLACE → RETURN_HOME (실패 시 SAFE_FINISH)
+
+**실패 사유(`TaskStatus.reason`)**: SLOT_FULL, SKU_MISMATCH, NO_ITEM, NO_SHELF_MARKER, NO_PATH, PLAN_TIMEOUT, PATH_REJECTED
+
+**미결정(이 결정과 별개)**: 마커 사전·크기·ID(7절), 마커·선반 오프셋 실측값, 선반 높이 실측값.
+
 ## 12. 변경 이력
 
 | 날짜 | 변경 내용 | 변경자 | 합의 확인 |
 |---|---|---|---|
 | 2026-11-19 | 4-6, 5, 6번에 `feature/changmin/interfaces`의 ROS 서비스/메시지 정의를 🟨 후보로 반영 | Unity 디지털트윈 | ⬜ 제어팀 확인 필요 |
+| 2026-11-25 | 11-1 입고 인터페이스 추가 (PlaceRequest·TaskStatus 확장, SubmitPath·ExecutePath·CreateInbound·CompleteInbound·GetInventory·PlanRequest·Waypoint·SlotStock·StockMovement·InventoryState 신규) | Claude Code(사용자 결정 반영) | ⬜ 팀 확인 필요 |
