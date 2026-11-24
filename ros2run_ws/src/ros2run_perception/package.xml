@@ -4,12 +4,14 @@
   <name>ros2run_perception</name>
   <version>0.0.0</version>
   <description>카메라로 블록과 마커를 찾는 노드 (골격, 카메라팀 확인 필요)</description>
-  <maintainer email="TODO@TODO">TODO</maintainer>
+  <maintainer email="maintainer@example.com">Project Maintainer</maintainer>
   <license>TODO: License declaration</license>
 
   <depend>rclpy</depend>
   <depend>sensor_msgs</depend>
   <depend>ros2run_interfaces</depend>
+  <depend>cv_bridge</depend>
+  <depend>fairino_msgs</depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
