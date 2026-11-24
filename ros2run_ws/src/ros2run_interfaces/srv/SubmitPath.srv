@@ -1,0 +1,9 @@
+# Unity → hmi_bridge(hmi/submit_path) → task_manager(task/submit_path): 계산한 경로 제출
+# 시작점은 현재 TCP, 마지막 점은 PlanRequest의 목표(칸 안쪽). 후퇴·그리퍼 해제·홈 복귀는 task_manager가 처리
+uint32 mission_id          # PlanRequest.mission_id와 같아야 함
+bool planned               # false: 경로를 찾지 못함 (waypoints는 비움)
+string fail_reason         # planned=false일 때: NO_PATH, COLLISION, IK_FAIL, UNREACHABLE 등
+ros2run_interfaces/Waypoint[] waypoints
+---
+bool accepted              # false: 미션 ID 불일치, 대기 중 아님, 경로 가드 거부 등
+string message             # 거부 사유: NOT_WAITING, MISSION_MISMATCH, EMPTY_PATH, GUARD_REJECTED

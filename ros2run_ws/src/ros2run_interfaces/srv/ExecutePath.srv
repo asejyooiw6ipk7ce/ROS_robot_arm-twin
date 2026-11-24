@@ -1,0 +1,14 @@
+# task_manager → control(/fr5/control/execute_path): 경유점 목록을 순서대로 실행
+# 실행 전에 전체 점을 motion_guard로 검사하고, 하나라도 거부되면 움직이지 않는다.
+ros2run_interfaces/Waypoint[] waypoints
+float32 timeout_s          # 점 하나당 시간 제한. 0이면 control 기본값
+---
+uint8 OK=0
+uint8 STOPPED=1            # Stop/E-Stop으로 중단
+uint8 REJECTED=2           # 가드(Z_min, XY 범위) 거부. 이동 전에 판정하므로 failed_index 점만 문제
+uint8 TIMEOUT=3
+uint8 FAILED=4             # 드라이버 호출 실패, 응답 오류
+uint8 result_code
+uint16 completed_count     # 도착을 확인한 점의 수
+int16 failed_index         # 실패·거부된 점의 인덱스. 없으면 -1
+string message

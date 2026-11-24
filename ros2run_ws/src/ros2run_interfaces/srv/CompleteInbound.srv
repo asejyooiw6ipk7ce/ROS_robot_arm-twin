@@ -1,0 +1,8 @@
+# task_manager → inventory(inbound/complete): 미션 결과를 DB에 반영
+# success=true일 때만 한 트랜잭션으로 qty+1, stock_movements 추가, 주문 DONE. false면 주문 FAILED + reason만 기록
+uint32 order_id
+bool success
+string reason              # success=false일 때: TaskStatus.reason과 같은 값 (NO_ITEM, NO_PATH, ...)
+---
+bool committed             # DB 반영 성공 여부
+string message             # 실패 사유: UNKNOWN_ORDER, ALREADY_COMPLETED, SLOT_FULL(경합), DB_ERROR

@@ -19,6 +19,11 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/GripperState.msg"
   "msg/TaskTarget.msg"
   "msg/RobotState.msg"
+  "msg/SlotStock.msg"
+  "msg/StockMovement.msg"
+  "msg/InventoryState.msg"
+  "msg/Waypoint.msg"
+  "msg/PlanRequest.msg"
   "srv/SystemCommand.srv"
   "srv/StartTask.srv"
   "srv/TaskControl.srv"
@@ -28,6 +33,11 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/Stop.srv"
   "srv/Recover.srv"
   "srv/PlaceRequest.srv"
+  "srv/SubmitPath.srv"
+  "srv/ExecutePath.srv"
+  "srv/CreateInbound.srv"
+  "srv/CompleteInbound.srv"
+  "srv/GetInventory.srv"
   DEPENDENCIES builtin_interfaces
 )
 

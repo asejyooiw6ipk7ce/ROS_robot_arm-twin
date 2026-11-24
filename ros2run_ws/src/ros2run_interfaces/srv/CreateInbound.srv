@@ -1,0 +1,9 @@
+# task_manager → inventory(inbound/create): 입고 주문 생성과 검증. 로봇이 움직이기 전에 호출
+string sku                 # 예: "SKU-001"
+string slot_id             # "S-1" ~ "S-3"
+---
+bool accepted
+string message             # 거부 사유: UNKNOWN_SKU, UNKNOWN_SLOT, SLOT_FULL, SKU_MISMATCH
+uint32 order_id            # 수락 시 새로 발급(상태 RUNNING). 거부 시 0
+string color               # 수락 시 pick할 블록 색 (DetectedObject3D 상수). items 테이블의 sku→color
+uint8 level                # 수락 시 칸의 층

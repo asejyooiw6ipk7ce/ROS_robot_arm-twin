@@ -1,5 +1,7 @@
-string color          # DetectedObject3D 색상 상수 중 하나 (RED, GREEN, ...)
-int32 marker_id       # 목표 마커 id (DetectedPallet.marker_id)
+string color          # DetectedObject3D 색상 상수 중 하나 (RED, GREEN, ...). 팔레트 배치용, 입고에서는 ""
+int32 marker_id       # 목표 마커 id (DetectedPallet.marker_id). 팔레트 배치용, 입고에서는 0
+string sku            # 입고 품목 ("SKU-001"). 비어 있지 않으면 입고 모드이고 color·marker_id는 무시
+string slot_id        # 입고 목표 칸 ("S-1" ~ "S-3"). sku와 함께 지정
 ---
 bool accepted         # state가 전이표·가드를 통과해 접수했는지 (task 수락 여부는 SystemStatus)
 string message        # state 거부 사유 (task 거부 사유는 SystemStatus.message)

@@ -1,0 +1,3 @@
+# inventory(inventory/get), hmi_bridge(hmi/inventory_get): 현재 재고 조회. Unity 시작·재접속 시 상태 복원에 사용
+---
+ros2run_interfaces/InventoryState state
