@@ -1,5 +1,6 @@
 using System;
 using RobotTwin.Core;
+using UnityEngine;
 
 namespace RobotTwin.Adapters
 {
@@ -13,7 +14,7 @@ namespace RobotTwin.Adapters
 
         public void SendPlaceCommand(PlaceCommand cmd)
         {
-            // TODO: 명령 수신 시 이동 시뮬레이션 구현
+            Debug.Log($"[Mock] PlaceCommand #{cmd.CommandId} color={cmd.Color} marker={cmd.MarkerId}");
         }
     }
 }

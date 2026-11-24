@@ -20,5 +20,9 @@ namespace RobotTwin.Core
     public struct RobotStatusMsg { }
 
     // Unity → 로봇 배치 명령 (색 조각, 목표 마커 ID 등). 필드는 합의 후 확정.
-    public struct PlaceCommand { }
+    public struct PlaceCommand {
+        public int CommandId; // 명령 식별자
+        public string Color; //조각 색
+        public int MarkerId; // 목표 마커 ID
+    }
 }
