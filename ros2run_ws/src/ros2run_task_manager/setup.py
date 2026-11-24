@@ -14,6 +14,7 @@ setup(
             'config/task.yaml',
             'config/mock_control.yaml',
             'config/mock_scene.yaml',
+            'config/real_scene_feed.yaml',
         ]),
     ],
     install_requires=['setuptools'],
