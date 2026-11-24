@@ -1,0 +1,12 @@
+# real_scene_feed.yaml — 수동 공급 연속 팔레타이징 시험용 (같은 위치에 RED 8개)
+blocks:
+  - {color: RED, x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+  - {color: RED, x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+  - {color: RED, x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+  - {color: RED, x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+  - {color: RED, x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+  - {color: RED, x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+  - {color: RED, x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+  - {color: RED, x: -497.369, y: -101.864, z: 5.357, theta: 0.0, confidence: 0.95}
+pallets:
+  - {color: RED, marker_id: 1, x: 53.033, y: -504.876, z: -20.000, theta: 0.0}
