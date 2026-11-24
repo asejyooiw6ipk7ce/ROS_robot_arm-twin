@@ -11,15 +11,18 @@ from fairino_msgs.msg import RobotNonrtState
 from fairino_msgs.srv import RemoteCmdInterface
 import pytest
 import rclpy
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from ros2run_interfaces.msg import GripperState
 from ros2run_interfaces.srv import Gripper, MoveTo, Recover, Stop
 
 from ros2run_control.control_node import (
     CMD_SERVICE,
     ControlNode,
     DEFAULT_NAMESPACE,
+    GRIPPER_STATE_TOPIC,
+    LATCHED_QOS,
     MOVE_TO_SRV,
     STATE_TOPIC,
     STOP_SRV,
@@ -1527,3 +1530,118 @@ def test_custom_namespace_override_and_ros_args_remap_preserve_external_driver_i
         if node_remap is not None:
             node_remap.destroy_node()
         node_custom.destroy_node()
+
+
+def _spin_until(nodes, predicate, timeout_s: float = 2.0) -> bool:
+    """Spin given nodes until predicate returns True or timeout expires."""
+    executor = SingleThreadedExecutor()
+    for node in nodes:
+        executor.add_node(node)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            executor.spin_once(timeout_sec=0.02)
+        return bool(predicate())
+    finally:
+        executor.shutdown()
+
+
+def test_gripper_state_publishes_initial_unknown_latched():
+    """Verify ControlNode publishes latched GRIP_UNKNOWN/CMD_NONE on startup."""
+    node, _ = _make_node()
+    sub_node = Node('test_gripper_state_sub_init')
+    received: list[GripperState] = []
+    sub_node.create_subscription(
+        GripperState,
+        _fr5_name(GRIPPER_STATE_TOPIC),
+        received.append,
+        LATCHED_QOS,
+    )
+    try:
+        assert _spin_until([node, sub_node], lambda: len(received) >= 1)
+        msg = received[0]
+        assert len(received) == 1
+        assert msg.grip_state == GripperState.GRIP_UNKNOWN
+        assert msg.last_cmd == GripperState.CMD_NONE
+        assert msg.pos == 0.0
+        assert msg.result_code == 0
+    finally:
+        sub_node.destroy_node()
+        node.destroy_node()
+
+
+def test_gripper_state_publishes_holding_with_default_close_pos():
+    """Verify CLOSE finishing with HOLDING publishes GripperState with YAML pos."""
+    def handler(cmd_str):
+        if cmd_str == 'GetGripperMotionDone()':
+            return SimpleNamespace(cmd_res='0,0,2')
+        return SimpleNamespace(cmd_res='0')
+
+    node = ControlNode(
+        auto_init=False,
+        parameter_overrides=[
+            *_TEST_GUARD_OVERRIDES,
+            Parameter('gripper_close_pos', value=25),
+        ],
+    )
+    fake_client = FakeCmdClient(handler=handler)
+    node._client = fake_client
+    node._cmd._client = fake_client
+    node._sleep = lambda _dt: None
+    _feed_pose(node, x=0.0, y=0.0, z=0.0, rz=0.0, done=0)
+
+    sub_node = Node('test_gripper_state_sub_holding')
+    received: list[GripperState] = []
+    sub_node.create_subscription(
+        GripperState,
+        _fr5_name(GRIPPER_STATE_TOPIC),
+        received.append,
+        LATCHED_QOS,
+    )
+    try:
+        assert _spin_until([node, sub_node], lambda: len(received) >= 1)
+        res = node.on_gripper(Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0))
+        assert res.result_code == Gripper.Response.OK
+        assert res.grip_state == Gripper.Response.GRIP_HOLDING
+
+        assert _spin_until([node, sub_node], lambda: len(received) >= 2)
+        msg = received[-1]
+        assert msg.grip_state == GripperState.GRIP_HOLDING
+        assert msg.last_cmd == GripperState.CMD_CLOSE
+        assert msg.pos == 25.0
+        assert msg.result_code == Gripper.Response.OK
+    finally:
+        sub_node.destroy_node()
+        node.destroy_node()
+
+
+def test_gripper_state_publishes_once_on_interference_failure():
+    """Verify interference rejection publishes GripperState once with FAILED."""
+    node, _ = _make_node(feed_state=False)
+    _feed_pose(node, emg=1)
+    sub_node = Node('test_gripper_state_sub_interference')
+    received: list[GripperState] = []
+    sub_node.create_subscription(
+        GripperState,
+        _fr5_name(GRIPPER_STATE_TOPIC),
+        received.append,
+        LATCHED_QOS,
+    )
+    try:
+        assert _spin_until([node, sub_node], lambda: len(received) >= 1)
+        count_before = len(received)
+
+        res = node.on_gripper(Gripper.Request(cmd=Gripper.Request.CLOSE, pos=10.0))
+        assert res.result_code == Gripper.Response.FAILED
+        assert _spin_until([node, sub_node], lambda: len(received) >= count_before + 1)
+        assert len(received) == count_before + 1
+        msg = received[-1]
+        assert msg.grip_state == GripperState.GRIP_UNKNOWN
+        assert msg.last_cmd == GripperState.CMD_CLOSE
+        assert msg.pos == 10.0
+        assert msg.result_code == Gripper.Response.FAILED
+    finally:
+        sub_node.destroy_node()
+        node.destroy_node()
