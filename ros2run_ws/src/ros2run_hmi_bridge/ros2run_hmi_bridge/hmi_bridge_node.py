@@ -1,7 +1,8 @@
 """ROS 2 HMI bridge node for FR5 digital twin synchronization."""
 
 # [신규 2026-11-20] hmi_bridge: Unity와 로봇 시스템 사이의 중계 노드
-# 스펙: §2(system/place 클라이언트), §3.1(관절 미러링), §3.2(배치 미러링), §5(PlaceRequest 중계)
+# 스펙: §2(system/place 클라이언트), §3.1(관절 미러링), §3.2(배치 미러링),
+#       §3.3(DT 상태 미러링), §5(PlaceRequest 중계)
 # 담당: Unity 담당 (본인)
 #
 # 구현 범위 (기본 namespace='/fr5', 내부 통신은 상대 경로, 외부 /nonrt_state_data는 절대 경로):
@@ -13,10 +14,14 @@
 #   - [완료/커밋 4] 4. 전역 네임스페이스(/fr5) 지정 및 내부 상대 경로 통일
 #   - [리팩터 2026-11-21] 실행 모델: SingleThreaded+async
 #                        -> MultiThreadedExecutor(4) + MutuallyExclusive 그룹 4개
-#   - [보류] 5. 하트비트 감시 및 그리퍼 상태 미러링: 이번 브랜치 범위에서 제외
+#   - [완료/2026-11-24] 5. DT 상태 미러링 확장:
+#                        /nonrt_state_data + control/gripper_state -> hmi/robot_state,
+#                        hmi/joint_states·hmi/robot_state 20 Hz 제한(MIRROR_PERIOD_S),
+#                        task/status -> hmi/task_status, task/target -> hmi/target 중계
 
 import math
 import threading
+import time
 from typing import Any, Optional
 
 from builtin_interfaces.msg import Time
@@ -34,9 +39,12 @@ from rclpy.qos import (
 from ros2run_interfaces.msg import (
     DetectedObject3D,
     DetectedPallet,
+    GripperState,
+    RobotState,
     SceneState,
     SystemStatus,
     TaskStatus,
+    TaskTarget,
 )
 from ros2run_interfaces.srv import PlaceRequest, SystemCommand
 from sensor_msgs.msg import JointState
@@ -48,11 +56,18 @@ ROBOT_STATE_TOPIC = '/nonrt_state_data'
 
 # 내부 토픽(상대 경로): 실행 시 노드 네임스페이스 아래 /fr5/... 로 자동 해석된다.
 JOINT_STATES_TOPIC = 'hmi/joint_states'
+HMI_ROBOT_STATE_TOPIC = 'hmi/robot_state'  # 로봇 원시 상태 + 그리퍼 캐시 미러링
+HMI_TASK_STATUS_TOPIC = 'hmi/task_status'  # task/status 중계
+HMI_TARGET_TOPIC = 'hmi/target'            # task/target 중계
 PERCEPTION_SCENE_TOPIC = 'perception/scene'
 TASK_STATUS_TOPIC = 'task/status'
+TASK_TARGET_TOPIC = 'task/target'
+GRIPPER_STATE_TOPIC = 'control/gripper_state'
 SYSTEM_STATUS_TOPIC = 'system/status'
 HMI_SCENE_TOPIC = 'hmi/scene'
 SCENE_PUBLISH_PERIOD_S = 1.0
+# joint_states·robot_state 공통 발행 주기 하한(20 Hz)
+MIRROR_PERIOD_S = 0.05
 
 # 내부 서비스(상대 경로): Unity <-> system_manager 명령 중계 경로.
 HMI_PLACE_SERVICE = 'hmi/place'
@@ -91,6 +106,13 @@ PERCEPTION_SCENE_QOS = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
     durability=DurabilityPolicy.VOLATILE,
 )
+# ROS-TCP-Endpoint 기본 구독 QoS(reliable, volatile)와 맞추고 최신 1개만 유지한다.
+ROBOT_STATE_QOS = QoSProfile(
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.VOLATILE,
+)
 
 # fairino5_v6.urdf 회전 관절 이름 및 순서 (그리퍼 관절 없음)
 JOINT_NAMES: tuple[str, ...] = ('j1', 'j2', 'j3', 'j4', 'j5', 'j6')
@@ -101,6 +123,23 @@ _JOINT_POS_ATTRS: tuple[str, ...] = (
     'j4_cur_pos',
     'j5_cur_pos',
     'j6_cur_pos',
+)
+# RobotNonrtState TCP 위치/자세(mm, deg)와 관절 토크 필드 순서
+_TCP_POS_ATTRS: tuple[str, ...] = (
+    'cart_x_cur_pos',
+    'cart_y_cur_pos',
+    'cart_z_cur_pos',
+    'cart_a_cur_pos',
+    'cart_b_cur_pos',
+    'cart_c_cur_pos',
+)
+_JOINT_TOR_ATTRS: tuple[str, ...] = (
+    'j1_cur_tor',
+    'j2_cur_tor',
+    'j3_cur_tor',
+    'j4_cur_tor',
+    'j5_cur_tor',
+    'j6_cur_tor',
 )
 
 
@@ -176,15 +215,17 @@ class HmiBridgeNode(Node):
     """Bridge FR5 robot state and task interfaces for the Unity digital twin."""
 
     # [모듈 개요 및 동시성 모델]
-    # 1. 관절 미러링: /nonrt_state_data(deg) -> /fr5/hmi/joint_states(rad)
+    # 1. 로봇 상태 미러링: /nonrt_state_data + control/gripper_state
+    #    -> hmi/joint_states(rad), hmi/robot_state (20 Hz 주기 제한)
     # 2. 씬 병합/발행: /fr5/perception/scene + /fr5/task/status -> /fr5/hmi/scene (변경 즉시 + 1 Hz)
-    # 3. 시스템 상태 캐싱: /fr5/system/status 내부 보관 (Unity는 직접 구독하므로 중계 생략)
-    # 4. Unity 명령 중계: /fr5/hmi/place -> /fr5/system/place,
+    # 3. 작업/목표 중계: task/status -> hmi/task_status, task/target -> hmi/target (latched)
+    # 4. 시스템 상태 캐싱: /fr5/system/status 내부 보관 (Unity는 직접 구독하므로 중계 생략)
+    # 5. Unity 명령 중계: /fr5/hmi/place -> /fr5/system/place,
     #    /fr5/hmi/command(START·STOP·HOME·RESET) -> /fr5/system/command
     #    (MANUAL 등 미지원 명령은 거부, Unity STOP은 소프트 스탑이며 안전 정지는 물리 E-Stop이 담당)
     # - 실행기 모델: MultiThreadedExecutor(num_threads=EXECUTOR_NUM_THREADS) +
     #   MutuallyExclusiveCallbackGroup 4개 (control_node.py와 동일한 패턴):
-    #   * _mirror_group: 구독 4개 + 1 Hz 씬 타이머 (직렬 실행 -> 씬/관절 상태 락 불필요)
+    #   * _mirror_group: 구독 6개 + 1 Hz 씬 타이머 (직렬 실행 -> 씬/관절/그리퍼 캐시 락 불필요)
     #   * _place_group: hmi/place 서비스 (요청 직렬 처리, 연타 시 스레드 1개만 점유)
     #   * _stop_group: hmi/command 서비스 (Place 대기 중에도 별도 스레드에서 STOP 등 명령 처리)
     #   * _client_group: system/place, system/command 클라이언트 (응답 수신과 대기 분리)
@@ -214,6 +255,11 @@ class HmiBridgeNode(Node):
         kwargs.setdefault('namespace', DEFAULT_NAMESPACE)
         super().__init__('hmi_bridge_node', **kwargs)
         self._link_lost_logged = False
+        self._last_mirror_mono: Optional[float] = None
+        # 그리퍼 토픽 수신 전 기본값: GRIP_UNKNOWN, CMD_NONE, 0.0
+        self._grip_state: int = int(GripperState.GRIP_UNKNOWN)
+        self._grip_last_cmd: int = int(GripperState.CMD_NONE)
+        self._grip_pos: float = 0.0
         self._mission_id = 0
         self._blocks: list[DetectedObject3D] = []
         self._pallets: list[DetectedPallet] = []
@@ -238,9 +284,24 @@ class HmiBridgeNode(Node):
             JOINT_STATES_TOPIC,
             10,
         )
+        self._robot_state_pub = self.create_publisher(
+            RobotState,
+            HMI_ROBOT_STATE_TOPIC,
+            ROBOT_STATE_QOS,
+        )
         self._scene_pub = self.create_publisher(
             SceneState,
             HMI_SCENE_TOPIC,
+            LATCHED_QOS,
+        )
+        self._task_status_pub = self.create_publisher(
+            TaskStatus,
+            HMI_TASK_STATUS_TOPIC,
+            LATCHED_QOS,
+        )
+        self._target_pub = self.create_publisher(
+            TaskTarget,
+            HMI_TARGET_TOPIC,
             LATCHED_QOS,
         )
 
@@ -249,6 +310,13 @@ class HmiBridgeNode(Node):
             ROBOT_STATE_TOPIC,
             self.on_robot_state,
             10,
+            callback_group=self._mirror_group,
+        )
+        self._gripper_state_sub = self.create_subscription(
+            GripperState,
+            GRIPPER_STATE_TOPIC,
+            self.on_gripper_state,
+            LATCHED_QOS,
             callback_group=self._mirror_group,
         )
         self._perception_scene_sub = self.create_subscription(
@@ -262,6 +330,13 @@ class HmiBridgeNode(Node):
             TaskStatus,
             TASK_STATUS_TOPIC,
             self.on_task_status,
+            LATCHED_QOS,
+            callback_group=self._mirror_group,
+        )
+        self._task_target_sub = self.create_subscription(
+            TaskTarget,
+            TASK_TARGET_TOPIC,
+            self.on_task_target,
             LATCHED_QOS,
             callback_group=self._mirror_group,
         )
@@ -472,7 +547,7 @@ class HmiBridgeNode(Node):
         self._publish_scene_if_changed()
 
     def on_task_status(self, msg: TaskStatus) -> None:
-        """Cache task mission_id/placed arrays and publish merged SceneState."""
+        """검증된 TaskStatus로 씬 병합 상태를 갱신하고 hmi/task_status로 중계한다."""
         # task/status는 mission_id·placed_colors·placed_marker_ids만 소유한다.
         # perception이 채운 blocks·pallets·stamp는 덮어쓰지 않고 병합 상태만 갱신한다.
         try:
@@ -499,6 +574,29 @@ class HmiBridgeNode(Node):
         self._placed_colors = placed_colors
         self._placed_marker_ids = placed_marker_ids
         self._publish_scene_if_changed()
+        self._task_status_pub.publish(msg)
+
+    def on_task_target(self, msg: TaskTarget) -> None:
+        """수신한 이동 목표(task/target)를 hmi/target으로 그대로 중계한다."""
+        self._target_pub.publish(msg)
+
+    def on_gripper_state(self, msg: GripperState) -> None:
+        """수신한 그리퍼 상태를 검증 후 내부 캐시에 저장한다."""
+        try:
+            grip_state = int(msg.grip_state)
+            last_cmd = int(msg.last_cmd)
+            pos = float(msg.pos)
+            if not math.isfinite(pos):
+                raise ValueError(f'Non-finite GripperState.pos: {pos!r}')
+        except (AttributeError, TypeError, ValueError) as exc:
+            self.get_logger().warning(
+                f'Ignoring invalid GripperState sample: {exc}'
+            )
+            return
+
+        self._grip_state = grip_state
+        self._grip_last_cmd = last_cmd
+        self._grip_pos = pos
 
     def on_system_status(self, msg: SystemStatus) -> None:
         """Cache latest SystemStatus internally without relaying to Unity."""
@@ -573,37 +671,49 @@ class HmiBridgeNode(Node):
             self._publish_scene()
 
     def on_robot_state(self, msg: RobotNonrtState) -> None:
-        """Mirror valid FR5 joint positions to /fr5/hmi/joint_states in radians."""
+        """유효한 FR5 상태를 20 Hz(MIRROR_PERIOD_S) 제한으로 joint_states·robot_state 발행."""
         # command_server는 연결/수신 실패 시 reconnect_flag!=0과 0 초기화된 관절값을 발행한다.
-        # 이를 무시해야 Unity가 마지막 관절 포즈를 유지한다.
+        # 이를 무시해야 Unity가 마지막 관절 포즈와 로봇 상태를 유지한다.
         if int(getattr(msg, 'reconnect_flag', 0)) != 0:
             if not self._link_lost_logged:
                 joint_topic = self._resolved_name(JOINT_STATES_TOPIC)
+                robot_topic = self._resolved_name(HMI_ROBOT_STATE_TOPIC)
                 self.get_logger().warning(
                     'FR5 /nonrt_state_data reconnect_flag != 0; '
-                    f'pausing {joint_topic} publish'
+                    f'pausing {joint_topic} and {robot_topic} publish'
                 )
                 self._link_lost_logged = True
             return
 
         if self._link_lost_logged:
             joint_topic = self._resolved_name(JOINT_STATES_TOPIC)
+            robot_topic = self._resolved_name(HMI_ROBOT_STATE_TOPIC)
             self.get_logger().info(
                 'FR5 /nonrt_state_data recovered; '
-                f'resuming {joint_topic} publish'
+                f'resuming {joint_topic} and {robot_topic} publish'
             )
             self._link_lost_logged = False
 
         try:
             joint_state = self._to_joint_state(msg)
+            robot_state = self._to_robot_state(msg)
         except (AttributeError, TypeError, ValueError) as exc:
             self.get_logger().warning(
                 f'Ignoring invalid RobotNonrtState sample: {exc}'
             )
             return
 
-        # E_STOP, ERROR, 수동 모드와 무관하게 유효한 관절 피드백은 계속 미러링한다.
+        now = time.monotonic()
+        if (
+            self._last_mirror_mono is not None
+            and (now - self._last_mirror_mono) < MIRROR_PERIOD_S
+        ):
+            return
+        self._last_mirror_mono = now
+
+        # E_STOP, ERROR, 수동 모드와 무관하게 유효한 로봇 피드백은 계속 미러링한다.
         self._joint_pub.publish(joint_state)
+        self._robot_state_pub.publish(robot_state)
 
     def _to_joint_state(self, nrt: RobotNonrtState) -> JointState:
         """Convert RobotNonrtState joint angles (deg) to a JointState message (rad)."""
@@ -620,6 +730,42 @@ class HmiBridgeNode(Node):
         joint_state.velocity = []
         joint_state.effort = []
         return joint_state
+
+    def _to_robot_state(self, nrt: RobotNonrtState) -> RobotState:
+        """원시 로봇 상태와 캐시된 그리퍼 상태를 묶어 RobotState 메시지로 변환한다."""
+        tcp_values = [float(getattr(nrt, attr)) for attr in _TCP_POS_ATTRS]
+        if not all(math.isfinite(val) for val in tcp_values):
+            raise ValueError(
+                f'Non-finite TCP pose in RobotNonrtState: {tcp_values!r}'
+            )
+        torque_values = [float(getattr(nrt, attr)) for attr in _JOINT_TOR_ATTRS]
+        if not all(math.isfinite(val) for val in torque_values):
+            raise ValueError(
+                f'Non-finite joint torque in RobotNonrtState: {torque_values!r}'
+            )
+
+        robot_state = RobotState()
+        robot_state.stamp = self.get_clock().now().to_msg()
+        robot_state.tcp_x = tcp_values[0]
+        robot_state.tcp_y = tcp_values[1]
+        robot_state.tcp_z = tcp_values[2]
+        robot_state.tcp_rx = tcp_values[3]
+        robot_state.tcp_ry = tcp_values[4]
+        robot_state.tcp_rz = tcp_values[5]
+        robot_state.joint_torque = torque_values
+        robot_state.robot_mode = int(nrt.robot_mode)
+        robot_state.estop = int(nrt.emg) != 0
+        robot_state.motion_done = int(nrt.robot_motion_done) == 1
+        robot_state.tool_num = int(nrt.tool_num)
+        robot_state.main_error_code = int(nrt.main_error_code)
+        robot_state.sub_error_code = int(nrt.sub_error_code)
+        robot_state.grip_state = self._grip_state
+        robot_state.grip_last_cmd = self._grip_last_cmd
+        robot_state.grip_pos = self._grip_pos
+        robot_state.grip_motion_done = int(nrt.grip_motion_done)
+        robot_state.gripper_error = int(nrt.grippererro)
+        robot_state.gripper_fault_num = int(nrt.gripperfaultnum)
+        return robot_state
 
 
 def main(args: Optional[list[str]] = None) -> None:
