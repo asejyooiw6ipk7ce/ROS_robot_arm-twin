@@ -5,6 +5,7 @@
 # 기본 namespace('/fr5') 아래 상대 경로 인터페이스를 제공한다:
 #   - 서버: task/start (StartTask), task/control (TaskControl)
 #   - 발행: task/status (TaskStatus, TRANSIENT_LOCAL + 1 Hz 재발행)
+#           task/target (TaskTarget, TRANSIENT_LOCAL)
 #   - 클라이언트: control/move_to, control/gripper, control/recover, control/stop,
 #                 perception/detect
 # 실행 모델: MultiThreadedExecutor(EXECUTOR_NUM_THREADS=5) +
@@ -27,7 +28,7 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from ros2run_interfaces.msg import TaskStatus
+from ros2run_interfaces.msg import TaskStatus, TaskTarget
 from ros2run_interfaces.srv import StartTask, TaskControl
 
 from ros2run_task_manager.mission_params import parse_place_one_param
@@ -43,9 +44,10 @@ from ros2run_task_manager.task_constants import (
     Event,
     GripState,
     MissionType,
+    MoveMode,
     Step,
 )
-from ros2run_task_manager.task_types import MissionOutcome
+from ros2run_task_manager.task_types import MissionOutcome, Pose
 
 DEFAULT_NAMESPACE = '/fr5'
 NODE_NAME = 'task_manager_node'
@@ -54,6 +56,8 @@ EXECUTOR_NUM_THREADS = 5  # 콜백 그룹 5개와 맞춤
 START_TASK_SERVICE = 'task/start'
 TASK_CONTROL_SERVICE = 'task/control'
 TASK_STATUS_TOPIC = 'task/status'
+# Unity 목표 미리보기용 이동 목표 토픽(상대 경로 -> /fr5/task/target)
+TASK_TARGET_TOPIC = 'task/target'
 
 STATUS_PUBLISH_PERIOD_S = 1.0
 MISSION_START_DELAY_S = 0.01
@@ -151,11 +155,17 @@ class TaskManagerNode(Node):
             on_step=self._on_step,
             on_placed=self._on_placed,
             on_total=self._on_total,
+            on_target=self._on_target,
         )
 
         self._status_pub = self.create_publisher(
             TaskStatus,
             TASK_STATUS_TOPIC,
+            LATCHED_QOS,
+        )
+        self._target_pub = self.create_publisher(
+            TaskTarget,
+            TASK_TARGET_TOPIC,
             LATCHED_QOS,
         )
         self._start_srv = self.create_service(
@@ -301,6 +311,24 @@ class TaskManagerNode(Node):
             self._total = int(total)
             msg = self._build_status_msg_locked()
         self._status_pub.publish(msg)
+
+    def _on_target(self, pose: Pose, mode: MoveMode, active: bool) -> None:
+        """이동 목표(MoveTo) 전송 직전(active=True)·응답 직후(active=False)에 TaskTarget을 발행한다."""
+        with self._state_lock:
+            mission_id = self._mission_id
+            step = self._step
+        msg = TaskTarget(
+            mission_id=mission_id,
+            step=step,
+            mode=int(mode),
+            x=float(pose.x),
+            y=float(pose.y),
+            z=float(pose.z),
+            rz=float(pose.rz),
+            active=bool(active),
+            stamp=self.get_clock().now().to_msg(),
+        )
+        self._target_pub.publish(msg)
 
     def on_start_task(
         self,

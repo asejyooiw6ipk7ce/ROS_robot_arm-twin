@@ -220,6 +220,10 @@ def _noop_total(_total: int) -> None:
     """총 작업 수 콜백이 없을 때 전달값을 무시한다."""
 
 
+def _noop_target(_pose: Pose, _mode: MoveMode, _active: bool) -> None:
+    """이동 목표 콜백이 없을 때 전달값을 무시한다."""
+
+
 def _group_markers_by_color(
     pallets: tuple[Marker, ...],
 ) -> dict[str, list[Marker]]:
@@ -337,6 +341,7 @@ class MissionRunner:
         on_step: Callable[[Step], None] = _noop_step,
         on_placed: Callable[[str, int], None] = _noop_placed,
         on_total: Callable[[int], None] = _noop_total,
+        on_target: Callable[[Pose, MoveMode, bool], None] = _noop_target,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         """포트·설정·콜백·실행 상태를 초기화한다."""
@@ -346,6 +351,7 @@ class MissionRunner:
         self._on_step = on_step
         self._on_placed = on_placed
         self._on_total = on_total
+        self._on_target = on_target
         self._sleep = sleep
         self.grip_state: GripState = GripState.UNKNOWN
         self.last_target: Optional[Pose] = None
@@ -367,10 +373,15 @@ class MissionRunner:
         timeout_s: float,
         stop: threading.Event,
     ) -> None:
-        """Send a MoveTo request and update last_target based on outcome."""
+        """이동 목표를 알린 뒤 MoveTo를 호출하고 결과에 따라 last_target을 갱신한다."""
         if stop.is_set():
             raise _MissionStopped('')
-        result = self._control.move_to(pose, mode, speed, timeout_s)
+        self._on_target(pose, mode, True)
+        try:
+            result = self._control.move_to(pose, mode, speed, timeout_s)
+        finally:
+            # move_to 중 예외가 나도 latched active=true가 남지 않도록 종료를 알린다.
+            self._on_target(pose, mode, False)
         if result.code == ResultCode.OK:
             self.last_target = pose
         elif result.code != ResultCode.REJECTED:

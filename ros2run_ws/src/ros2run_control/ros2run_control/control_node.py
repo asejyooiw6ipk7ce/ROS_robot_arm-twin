@@ -3,8 +3,10 @@
 # [모듈 개요]
 # 클래스 다이어그램의 ControlNode 구현체.
 # 기본 namespace('/fr5') 아래 상대 경로 4개 서비스(control/move_to, control/gripper,
-# control/stop, control/recover -> /fr5/control/*)를 제공하고, 내부 부품인
-# MotionGuard·FairinoCommander·ArrivalWaiter를 조합해 FR5 로봇 이동 및 그리퍼 동작을 수행한다.
+# control/stop, control/recover -> /fr5/control/*)를 제공하고,
+# control/gripper_state(/fr5/control/gripper_state, latched) 토픽으로 그리퍼 상태를 발행하며,
+# 내부 부품인 MotionGuard·FairinoCommander·ArrivalWaiter를 조합해 FR5 로봇 이동 및
+# 그리퍼 동작을 수행한다.
 # 외부 Fairino 드라이버 인터페이스(/fairino_remote_command_service, /nonrt_state_data)는
 # 전역 절대 경로를 유지한다.
 #   - 실행 모델: MoveTo/Gripper가 도착 대기(ArrivalWaiter.wait)로 블로킹되는 동안에도
@@ -26,6 +28,8 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from ros2run_interfaces.msg import GripperState
 from ros2run_interfaces.srv import Gripper, MoveTo, Recover, Stop
 
 from ros2run_control.arrival_waiter import (
@@ -57,6 +61,15 @@ MOVE_TO_SRV = 'control/move_to'
 GRIPPER_SRV = 'control/gripper'
 STOP_SRV = 'control/stop'
 RECOVER_SRV = 'control/recover'
+
+# 그리퍼 상태 원본 토픽(상대 경로 -> /fr5/control/gripper_state).
+GRIPPER_STATE_TOPIC = 'control/gripper_state'
+# 늦게 붙는 구독자(hmi_bridge·테스트)도 마지막 그리퍼 상태를 바로 받도록 latched QoS 사용.
+LATCHED_QOS = QoSProfile(
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
 
 GRIPPER_ACT_WAIT_S = 1.0
 GRIPPER_DONE_TIMEOUT_S = 5.0
@@ -180,6 +193,18 @@ class ControlNode(Node):
             self._on_state,
             10,
             callback_group=self._state_group,
+        )
+        # 그리퍼 상태 토픽을 먼저 생성해 기동 직후 미확정(UNKNOWN) 상태를 1회 래치한다.
+        self._gripper_state_pub = self.create_publisher(
+            GripperState,
+            GRIPPER_STATE_TOPIC,
+            LATCHED_QOS,
+        )
+        self._publish_gripper_state(
+            grip_state=GripperState.GRIP_UNKNOWN,
+            last_cmd=GripperState.CMD_NONE,
+            pos=0.0,
+            result_code=0,
         )
 
         if auto_init:
@@ -510,28 +535,66 @@ class ControlNode(Node):
             res.message = f'Arrival timeout ({timeout}s)'
         return res
 
+    def _publish_gripper_state(
+        self,
+        *,
+        grip_state: int,
+        last_cmd: int,
+        pos: float,
+        result_code: int,
+    ) -> None:
+        """그리퍼 상태 메시지를 구성해 latched 토픽으로 1회 발행한다."""
+        msg = GripperState()
+        msg.grip_state = int(grip_state)
+        msg.last_cmd = int(last_cmd)
+        msg.pos = float(pos)
+        msg.result_code = int(result_code)
+        msg.stamp = self.get_clock().now().to_msg()
+        self._gripper_state_pub.publish(msg)
+
     def on_gripper(
         self,
         req: Gripper.Request,
         res: Optional[Gripper.Response] = None,
     ) -> Gripper.Response:
-        """Handle Gripper service request (OPEN/CLOSE) and report grip_state."""
+        """Gripper 서비스 요청을 실행하고 결과를 control/gripper_state로 발행한다."""
         if res is None:
             res = Gripper.Response()
 
+        res, pos = self._execute_gripper(req, res)
+        cmd = int(req.cmd)
+        last_cmd = (
+            cmd
+            if cmd in (Gripper.Request.OPEN, Gripper.Request.CLOSE)
+            else GripperState.CMD_NONE
+        )
+        self._publish_gripper_state(
+            grip_state=res.grip_state,
+            last_cmd=last_cmd,
+            pos=pos,
+            result_code=res.result_code,
+        )
+        return res
+
+    def _execute_gripper(
+        self,
+        req: Gripper.Request,
+        res: Gripper.Response,
+    ) -> tuple[Gripper.Response, float]:
+        """Gripper 동작을 수행하고 (응답 객체, 실제 적용 목표 위치 %)를 반환한다."""
         cmd = int(req.cmd)
         if cmd not in (Gripper.Request.OPEN, Gripper.Request.CLOSE):
             res.result_code = Gripper.Response.FAILED
             res.grip_state = Gripper.Response.GRIP_UNKNOWN
             res.message = f'Invalid gripper cmd: {cmd}'
-            return res
+            return res, 0.0
 
         raw_pos = float(req.pos)
         if not math.isfinite(raw_pos) or raw_pos < 0.0 or raw_pos > 100.0:
             res.result_code = Gripper.Response.FAILED
             res.grip_state = Gripper.Response.GRIP_UNKNOWN
             res.message = f'Invalid gripper pos: {req.pos}'
-            return res
+            return res, 0.0
         if raw_pos == 0.0:
             pos = (
                 self._gripper_open_pos
@@ -549,7 +612,7 @@ class ControlNode(Node):
             self.get_logger().warning(
                 f'Gripper blocked by interference: {reason}'
             )
-            return res
+            return res, float(pos)
 
         start_stop_seq = self._stop_seq
         try:
@@ -558,12 +621,12 @@ class ControlNode(Node):
                 res.result_code = Gripper.Response.STOPPED
                 res.grip_state = Gripper.Response.GRIP_UNKNOWN
                 res.message = 'Stopped'
-                return res
+                return res, float(pos)
             if cmd == Gripper.Request.OPEN:
                 res.result_code = Gripper.Response.OK
                 res.grip_state = Gripper.Response.GRIP_OPEN
                 res.message = 'Gripper opened'
-                return res
+                return res, float(pos)
 
             # 닫기(CLOSE) 후 파지 상태가 확정될 때까지 폴링
             res.result_code, res.grip_state, res.message = (
@@ -578,7 +641,7 @@ class ControlNode(Node):
             res.grip_state = Gripper.Response.GRIP_UNKNOWN
             res.message = str(exc)
 
-        return res
+        return res, float(pos)
 
     def _wait_gripper_done(
         self, start_stop_seq: int

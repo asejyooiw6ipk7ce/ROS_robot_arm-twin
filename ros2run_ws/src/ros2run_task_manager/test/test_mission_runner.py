@@ -1556,3 +1556,89 @@ def test_p5_palletizing_grip_empty_exhausts_retries_runs_safe_finish():
         Event.FAILED, Step.GRASP, REASON_GRIP_EMPTY, 'empty 2'
     )
     assert steps[-1] == Step.SAFE_FINISH
+
+
+def test_target_callback_emits_active_true_false_pairs_for_place_one():
+    """성공하는 PLACE_ONE에서 on_target이 MoveTo 순서대로 (True, False) 쌍으로 호출된다."""
+    cfg = _make_config()
+    control = FakeControl()
+    perception = _default_perception()
+    targets: list[tuple[Pose, MoveMode, bool]] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_target=lambda pose, mode, active: targets.append((pose, mode, active)),
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(Event.DONE, Step.RETURN_HOME, '', '')
+    expected_pairs = [
+        item
+        for call in control.calls
+        if call[0] == 'move_to'
+        for item in ((call[1], call[2], True), (call[1], call[2], False))
+    ]
+    assert targets == expected_pairs
+
+
+def test_target_callback_emits_active_false_when_move_fails():
+    """MoveTo가 FAILED를 반환해도 해당 이동의 active=False가 호출된다."""
+    cfg = _make_config()
+    control = FakeControl()
+    control.set_move_result(0, MoveResult(ResultCode.FAILED, 'driver error'))
+    perception = _default_perception()
+    targets: list[tuple[Pose, MoveMode, bool]] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_target=lambda pose, mode, active: targets.append((pose, mode, active)),
+        sleep=lambda _s: None,
+    )
+
+    outcome = runner.run_place_one(
+        'RED', 3, threading.Event(), threading.Event()
+    )
+
+    assert outcome == MissionOutcome(
+        Event.FAILED, Step.OBSERVE, REASON_MOVE_FAILED, 'driver error'
+    )
+    assert targets[:2] == [
+        (cfg.observe_place, MoveMode.J, True),
+        (cfg.observe_place, MoveMode.J, False),
+    ]
+
+
+def test_target_callback_emits_active_false_when_move_raises_exception():
+    """move_to가 예외를 던져도 on_target(False)가 호출되고 예외가 그대로 전파된다."""
+    cfg = _make_config()
+    control = FakeControl()
+
+    def _raise_move_error() -> None:
+        raise RuntimeError('move boom')
+
+    control.set_move_hook(0, _raise_move_error)
+    perception = _default_perception()
+    targets: list[tuple[Pose, MoveMode, bool]] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_target=lambda pose, mode, active: targets.append((pose, mode, active)),
+        sleep=lambda _s: None,
+    )
+
+    with pytest.raises(RuntimeError, match='move boom'):
+        runner.run_place_one(
+            'RED', 3, threading.Event(), threading.Event()
+        )
+
+    assert targets == [
+        (cfg.observe_place, MoveMode.J, True),
+        (cfg.observe_place, MoveMode.J, False),
+    ]
