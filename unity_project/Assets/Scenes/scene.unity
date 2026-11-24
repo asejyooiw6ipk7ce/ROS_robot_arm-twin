@@ -1368,6 +1368,8 @@ GameObject:
   m_Component:
   - component: {fileID: 442764394}
   - component: {fileID: 442764393}
+  - component: {fileID: 442764395}
+  - component: {fileID: 442764396}
   m_Layer: 0
   m_Name: Twin
   m_TagString: Untagged
@@ -1389,6 +1391,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::RobotTwin.Control.TwinController
   robotSync: {fileID: 196587072}
   useRos: 1
+  dryRun: 1
 --- !u!4 &442764394
 Transform:
   m_ObjectHideFlags: 0
@@ -1404,6 +1407,32 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &442764395
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 442764392}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 21cf032c6563ae946b07480f4186d144, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::RobotTwin.Control.CommandController
+--- !u!114 &442764396
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 442764392}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 735d4d4a8b32e934388718726fa517af, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::ServiceTester
+  twin: {fileID: 442764393}
+  pointNo: 1
 --- !u!1 &455606100
 GameObject:
   m_ObjectHideFlags: 8
