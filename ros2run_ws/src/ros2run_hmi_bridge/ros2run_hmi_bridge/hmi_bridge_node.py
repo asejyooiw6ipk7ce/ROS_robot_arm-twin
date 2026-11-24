@@ -255,6 +255,8 @@ class HmiBridgeNode(Node):
         kwargs.setdefault('namespace', DEFAULT_NAMESPACE)
         super().__init__('hmi_bridge_node', **kwargs)
         self._link_lost_logged = False
+        # RobotState 부가 필드 변환 실패 경고가 100 Hz로 반복 출력되지 않도록 상태 기억
+        self._robot_state_invalid_logged = False
         self._last_mirror_mono: Optional[float] = None
         # 그리퍼 토픽 수신 전 기본값: GRIP_UNKNOWN, CMD_NONE, 0.0
         self._grip_state: int = int(GripperState.GRIP_UNKNOWN)
@@ -671,7 +673,7 @@ class HmiBridgeNode(Node):
             self._publish_scene()
 
     def on_robot_state(self, msg: RobotNonrtState) -> None:
-        """유효한 FR5 상태를 20 Hz(MIRROR_PERIOD_S) 제한으로 joint_states·robot_state 발행."""
+        """유효한 관절 상태는 20 Hz로 계속 발행하고 RobotState 변환 오류는 격리한다."""
         # command_server는 연결/수신 실패 시 reconnect_flag!=0과 0 초기화된 관절값을 발행한다.
         # 이를 무시해야 Unity가 마지막 관절 포즈와 로봇 상태를 유지한다.
         if int(getattr(msg, 'reconnect_flag', 0)) != 0:
@@ -696,12 +698,25 @@ class HmiBridgeNode(Node):
 
         try:
             joint_state = self._to_joint_state(msg)
-            robot_state = self._to_robot_state(msg)
         except (AttributeError, TypeError, ValueError) as exc:
             self.get_logger().warning(
                 f'Ignoring invalid RobotNonrtState sample: {exc}'
             )
             return
+
+        # 관절값이 정상이면 TCP·토크 등 부가 필드 오류로 joint_states 발행이 막히지 않게 분리한다.
+        robot_state: Optional[RobotState] = None
+        try:
+            robot_state = self._to_robot_state(msg)
+        except (AttributeError, TypeError, ValueError) as exc:
+            # 부가 필드 오류가 100 Hz로 로그를 채우지 않도록 최초 1회만 경고한다.
+            if not self._robot_state_invalid_logged:
+                self.get_logger().warning(
+                    f'Skipping invalid RobotState fields: {exc}'
+                )
+                self._robot_state_invalid_logged = True
+        else:
+            self._robot_state_invalid_logged = False
 
         now = time.monotonic()
         if (
@@ -713,7 +728,8 @@ class HmiBridgeNode(Node):
 
         # E_STOP, ERROR, 수동 모드와 무관하게 유효한 로봇 피드백은 계속 미러링한다.
         self._joint_pub.publish(joint_state)
-        self._robot_state_pub.publish(robot_state)
+        if robot_state is not None:
+            self._robot_state_pub.publish(robot_state)
 
     def _to_joint_state(self, nrt: RobotNonrtState) -> JointState:
         """Convert RobotNonrtState joint angles (deg) to a JointState message (rad)."""

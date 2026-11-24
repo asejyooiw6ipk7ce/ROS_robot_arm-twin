@@ -377,8 +377,11 @@ class MissionRunner:
         if stop.is_set():
             raise _MissionStopped('')
         self._on_target(pose, mode, True)
-        result = self._control.move_to(pose, mode, speed, timeout_s)
-        self._on_target(pose, mode, False)
+        try:
+            result = self._control.move_to(pose, mode, speed, timeout_s)
+        finally:
+            # move_to 중 예외가 나도 latched active=true가 남지 않도록 종료를 알린다.
+            self._on_target(pose, mode, False)
         if result.code == ResultCode.OK:
             self.last_target = pose
         elif result.code != ResultCode.REJECTED:

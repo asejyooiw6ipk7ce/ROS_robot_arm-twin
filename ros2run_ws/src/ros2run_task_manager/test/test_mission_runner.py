@@ -1612,3 +1612,33 @@ def test_target_callback_emits_active_false_when_move_fails():
         (cfg.observe_place, MoveMode.J, True),
         (cfg.observe_place, MoveMode.J, False),
     ]
+
+
+def test_target_callback_emits_active_false_when_move_raises_exception():
+    """move_to가 예외를 던져도 on_target(False)가 호출되고 예외가 그대로 전파된다."""
+    cfg = _make_config()
+    control = FakeControl()
+
+    def _raise_move_error() -> None:
+        raise RuntimeError('move boom')
+
+    control.set_move_hook(0, _raise_move_error)
+    perception = _default_perception()
+    targets: list[tuple[Pose, MoveMode, bool]] = []
+    runner = MissionRunner(
+        control,
+        perception,
+        cfg,
+        on_target=lambda pose, mode, active: targets.append((pose, mode, active)),
+        sleep=lambda _s: None,
+    )
+
+    with pytest.raises(RuntimeError, match='move boom'):
+        runner.run_place_one(
+            'RED', 3, threading.Event(), threading.Event()
+        )
+
+    assert targets == [
+        (cfg.observe_place, MoveMode.J, True),
+        (cfg.observe_place, MoveMode.J, False),
+    ]

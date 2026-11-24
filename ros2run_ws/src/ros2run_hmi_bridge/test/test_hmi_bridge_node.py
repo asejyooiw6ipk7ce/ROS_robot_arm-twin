@@ -1922,3 +1922,37 @@ def test_task_status_and_task_target_relay_to_hmi_topics():
         assert HMI_TARGET_TOPIC == 'hmi/target'
     finally:
         node.destroy_node()
+
+
+def test_invalid_robot_state_fields_still_publish_joint_states_and_recover(monkeypatch):
+    """관절이 정상이면 TCP NaN 시 joint_states만 발행되고, 정상 복구 후 둘 다 발행된다."""
+    clock = {'t': 10.0}
+    monkeypatch.setattr(hmi_bridge_mod.time, 'monotonic', lambda: clock['t'])
+    node = HmiBridgeNode(scene_publish_period_s=60.0)
+    joint_pub: list[JointState] = []
+    robot_pub: list[RobotState] = []
+    node._joint_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(joint_pub.append)},
+    )()
+    node._robot_state_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(robot_pub.append)},
+    )()
+    try:
+        bad_tcp_nrt = _make_nonrt_state()
+        bad_tcp_nrt.cart_x_cur_pos = math.nan
+        node.on_robot_state(bad_tcp_nrt)
+
+        assert len(joint_pub) == 1
+        assert len(robot_pub) == 0
+
+        clock['t'] += MIRROR_PERIOD_S + 0.001
+        node.on_robot_state(_make_nonrt_state())
+
+        assert len(joint_pub) == 2
+        assert len(robot_pub) == 1
+    finally:
+        node.destroy_node()
