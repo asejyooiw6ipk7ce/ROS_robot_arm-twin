@@ -2,7 +2,8 @@
 
 # [모듈 개요]
 # 실제 FR5 드라이버(fairino_msgs)에 의존하지 않고 task_manager의 제어 클라이언트가
-# 기대하는 4개 서비스(/fr5/control/move_to, gripper, stop, recover)를 모사한다.
+# 기대하는 4개 서비스(/fr5/control/move_to, gripper, stop, recover)를 모사하며,
+# control_node와 동일하게 /fr5/control/gripper_state(latched) 토픽을 발행한다.
 # 실행 모델: MultiThreadedExecutor(EXECUTOR_NUM_THREADS=2) +
 #   MutuallyExclusiveCallbackGroup 2개(_motion_group, _control_group)로
 #   이동/그리퍼 대기 중에도 Stop·Recover 콜백이 즉시 처리되도록 분리한다.
@@ -16,6 +17,8 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from ros2run_interfaces.msg import GripperState
 from ros2run_interfaces.srv import Gripper, MoveTo, Recover, Stop
 
 DEFAULT_NAMESPACE = '/fr5'  # task_manager·control과 맞추는 기본 네임스페이스
@@ -27,6 +30,14 @@ MOVE_TO_SRV = 'control/move_to'
 GRIPPER_SRV = 'control/gripper'
 STOP_SRV = 'control/stop'
 RECOVER_SRV = 'control/recover'
+
+# control_node.py와 동일한 그리퍼 상태 토픽 및 latched QoS
+GRIPPER_STATE_TOPIC = 'control/gripper_state'
+LATCHED_QOS = QoSProfile(
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
 
 # close_grip_state 파라미터 문자열과 Gripper 응답 상수의 매핑 테이블
 _CLOSE_GRIP_STATE_MAP: dict[str, int] = {
@@ -131,6 +142,18 @@ class MockControlNode(Node):
             RECOVER_SRV,
             self.on_recover,
             callback_group=self._control_group,
+        )
+        # 실제 control_node와 동일하게 기동 직후 UNKNOWN 상태를 1회 래치한다.
+        self._gripper_state_pub = self.create_publisher(
+            GripperState,
+            GRIPPER_STATE_TOPIC,
+            LATCHED_QOS,
+        )
+        self._publish_gripper_state(
+            grip_state=GripperState.GRIP_UNKNOWN,
+            last_cmd=GripperState.CMD_NONE,
+            pos=0.0,
+            result_code=0,
         )
 
     def _validate_timing_and_grip_params(self, close_state_name: str) -> None:
@@ -243,55 +266,96 @@ class MockControlNode(Node):
         )
         return res
 
+    def _publish_gripper_state(
+        self,
+        *,
+        grip_state: int,
+        last_cmd: int,
+        pos: float,
+        result_code: int,
+    ) -> None:
+        """그리퍼 상태 메시지를 구성해 latched 토픽으로 1회 발행한다."""
+        msg = GripperState()
+        msg.grip_state = int(grip_state)
+        msg.last_cmd = int(last_cmd)
+        msg.pos = float(pos)
+        msg.result_code = int(result_code)
+        msg.stamp = self.get_clock().now().to_msg()
+        self._gripper_state_pub.publish(msg)
+
     def on_gripper(
         self,
         req: Gripper.Request,
         res: Optional[Gripper.Response] = None,
     ) -> Gripper.Response:
+        """그리퍼 요청을 모사 실행하고 결과를 control/gripper_state로 발행한다."""
+        if res is None:
+            res = Gripper.Response()
+
+        res, pos = self._execute_gripper(req, res)
+        cmd = int(req.cmd)
+        self.get_logger().info(
+            f'Gripper(cmd={cmd}) -> code={res.result_code}, '
+            f'grip_state={res.grip_state} ({res.message})'
+        )
+        last_cmd = (
+            cmd
+            if cmd in (Gripper.Request.OPEN, Gripper.Request.CLOSE)
+            else GripperState.CMD_NONE
+        )
+        self._publish_gripper_state(
+            grip_state=res.grip_state,
+            last_cmd=last_cmd,
+            pos=pos,
+            result_code=res.result_code,
+        )
+        return res
+
+    def _execute_gripper(
+        self,
+        req: Gripper.Request,
+        res: Gripper.Response,
+    ) -> tuple[Gripper.Response, float]:
         """
-        그리퍼(OPEN/CLOSE) 요청을 모사 실행하고 파지 상태를 반환한다.
+        그리퍼(OPEN/CLOSE) 모사 동작을 수행하고 (응답, 위치 %)를 반환한다.
 
         무엇을/왜: OPEN/CLOSE 명령을 gripper_delay_s 동안 _stop_event.wait()로 모사하고,
         CLOSE 시 close_grip_state 파라미터에 따라 HOLDING 또는 EMPTY 경로를 시험할 수 있게 한다.
         인자:
             req: Gripper 서비스 요청(cmd, pos).
-            res: 채워서 반환할 응답 객체(직접 호출 테스트 시 생략 가능).
+            res: 채워서 반환할 응답 객체.
         반환:
-            result_code와 grip_state가 설정된 Gripper.Response.
+            (result_code·grip_state가 설정된 Gripper.Response, 위치 %).
         주의:
             MoveTo와 동일하게 시작 시 _stop_event를 clear해 이전 Stop의 영향을 끊는다.
         """
-        if res is None:
-            res = Gripper.Response()
-
         cmd = int(req.cmd)
         if cmd not in (Gripper.Request.OPEN, Gripper.Request.CLOSE):
             res.result_code = Gripper.Response.FAILED
             res.grip_state = Gripper.Response.GRIP_UNKNOWN
             res.message = f'Invalid gripper cmd: {cmd}'
+            return res, 0.0
+
+        # Stop 이후 새로 들어온 그리퍼 동작은 정상 실행된다(control과 같음).
+        if not self._shutting_down:
+            self._stop_event.clear()
+
+        if self._stop_event.wait(timeout=self._gripper_delay_s):
+            res.result_code = Gripper.Response.STOPPED
+            res.grip_state = Gripper.Response.GRIP_UNKNOWN
+            res.message = 'Stopped (mock)'
+        elif cmd == Gripper.Request.OPEN:
+            res.result_code = Gripper.Response.OK
+            res.grip_state = Gripper.Response.GRIP_OPEN
+            res.message = 'Gripper opened (mock)'
         else:
-            # Stop 이후 새로 들어온 그리퍼 동작은 정상 실행된다(control과 같음).
-            if not self._shutting_down:
-                self._stop_event.clear()
+            res.result_code = Gripper.Response.OK
+            res.grip_state = self._resolve_close_grip_state()
+            res.message = 'Gripper closed (mock)'
 
-            if self._stop_event.wait(timeout=self._gripper_delay_s):
-                res.result_code = Gripper.Response.STOPPED
-                res.grip_state = Gripper.Response.GRIP_UNKNOWN
-                res.message = 'Stopped (mock)'
-            elif cmd == Gripper.Request.OPEN:
-                res.result_code = Gripper.Response.OK
-                res.grip_state = Gripper.Response.GRIP_OPEN
-                res.message = 'Gripper opened (mock)'
-            else:
-                res.result_code = Gripper.Response.OK
-                res.grip_state = self._resolve_close_grip_state()
-                res.message = 'Gripper closed (mock)'
-
-        self.get_logger().info(
-            f'Gripper(cmd={cmd}) -> code={res.result_code}, '
-            f'grip_state={res.grip_state} ({res.message})'
-        )
-        return res
+        raw_pos = float(req.pos)
+        pos = raw_pos if math.isfinite(raw_pos) else 0.0
+        return res, pos
 
     def on_stop(
         self,

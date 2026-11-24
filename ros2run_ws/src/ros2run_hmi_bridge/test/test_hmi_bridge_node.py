@@ -22,13 +22,17 @@ from rclpy.qos import (
 from ros2run_interfaces.msg import (
     DetectedObject3D,
     DetectedPallet,
+    GripperState,
+    RobotState,
     SceneState,
     SystemStatus,
     TaskStatus,
+    TaskTarget,
 )
 from ros2run_interfaces.srv import PlaceRequest, SystemCommand
 from sensor_msgs.msg import JointState
 
+import ros2run_hmi_bridge.hmi_bridge_node as hmi_bridge_mod
 from ros2run_hmi_bridge.hmi_bridge_node import (
     DEFAULT_NAMESPACE,
     ERR_SERVICE_FAILED,
@@ -38,17 +42,22 @@ from ros2run_hmi_bridge.hmi_bridge_node import (
     EXECUTOR_NUM_THREADS,
     HMI_COMMAND_SERVICE,
     HMI_PLACE_SERVICE,
+    HMI_ROBOT_STATE_TOPIC,
     HMI_SCENE_TOPIC,
+    HMI_TARGET_TOPIC,
+    HMI_TASK_STATUS_TOPIC,
     HmiBridgeNode,
     JOINT_NAMES,
     JOINT_STATES_TOPIC,
     LATCHED_QOS,
+    MIRROR_PERIOD_S,
     PERCEPTION_SCENE_TOPIC,
     ROBOT_STATE_TOPIC,
     SYSTEM_COMMAND_SERVICE,
     SYSTEM_PLACE_SERVICE,
     SYSTEM_STATUS_TOPIC,
     TASK_STATUS_TOPIC,
+    TASK_TARGET_TOPIC,
 )
 
 
@@ -1706,3 +1715,244 @@ def test_custom_namespace_override_and_ros_args_remap_preserve_external_driver_t
         if node_remap is not None:
             node_remap.destroy_node()
         node_custom.destroy_node()
+
+
+# =============================================================================
+# [5. DT 상태 미러링 확장 테스트] robot_state·20 Hz 제한·task_status·target 중계
+# =============================================================================
+
+
+def test_robot_state_mirrors_nonrt_fields():
+    """유효한 RobotNonrtState의 TCP·토크·상태·에러·그리퍼 원시 필드가 robot_state로 복사된다."""
+    node = HmiBridgeNode(scene_publish_period_s=60.0)
+    published: list[RobotState] = []
+    node._robot_state_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(published.append)},
+    )()
+    try:
+        nrt = _make_nonrt_state(emg=1, robot_mode=1, main_error_code=42)
+        nrt.cart_x_cur_pos = 110.5
+        nrt.cart_y_cur_pos = -220.25
+        nrt.cart_z_cur_pos = 330.0
+        nrt.cart_a_cur_pos = 179.0
+        nrt.cart_b_cur_pos = -1.5
+        nrt.cart_c_cur_pos = 45.25
+        nrt.j1_cur_tor = 1.1
+        nrt.j2_cur_tor = 2.2
+        nrt.j3_cur_tor = 3.3
+        nrt.j4_cur_tor = -4.4
+        nrt.j5_cur_tor = -5.5
+        nrt.j6_cur_tor = 6.6
+        nrt.robot_motion_done = 1
+        nrt.tool_num = 2
+        nrt.sub_error_code = 7
+        nrt.grip_motion_done = 2
+        nrt.grippererro = 1
+        nrt.gripperfaultnum = 9
+
+        node.on_robot_state(nrt)
+
+        assert len(published) == 1
+        out = published[0]
+        assert out.tcp_x == pytest.approx(110.5)
+        assert out.tcp_y == pytest.approx(-220.25)
+        assert out.tcp_z == pytest.approx(330.0)
+        assert out.tcp_rx == pytest.approx(179.0)
+        assert out.tcp_ry == pytest.approx(-1.5)
+        assert out.tcp_rz == pytest.approx(45.25)
+        assert list(out.joint_torque) == pytest.approx([1.1, 2.2, 3.3, -4.4, -5.5, 6.6])
+        assert out.robot_mode == 1
+        assert out.estop is True
+        assert out.motion_done is True
+        assert out.tool_num == 2
+        assert out.main_error_code == 42
+        assert out.sub_error_code == 7
+        assert out.grip_motion_done == 2
+        assert out.gripper_error == 1
+        assert out.gripper_fault_num == 9
+    finally:
+        node.destroy_node()
+
+
+def test_robot_state_uses_cached_gripper_state_and_unknown_default(monkeypatch):
+    """그리퍼 상태 수신 전 기본값은 GRIP_UNKNOWN이고 수신 후 캐시 값이 반영된다."""
+    clock = {'t': 10.0}
+    monkeypatch.setattr(hmi_bridge_mod.time, 'monotonic', lambda: clock['t'])
+    node = HmiBridgeNode(scene_publish_period_s=60.0)
+    published: list[RobotState] = []
+    node._robot_state_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(published.append)},
+    )()
+    try:
+        node.on_robot_state(_make_nonrt_state())
+        assert len(published) == 1
+        assert published[0].grip_state == GripperState.GRIP_UNKNOWN
+        assert published[0].grip_last_cmd == GripperState.CMD_NONE
+        assert published[0].grip_pos == pytest.approx(0.0)
+
+        node.on_gripper_state(
+            GripperState(
+                grip_state=GripperState.GRIP_HOLDING,
+                last_cmd=GripperState.CMD_CLOSE,
+                pos=35.0,
+                result_code=0,
+            )
+        )
+        clock['t'] += MIRROR_PERIOD_S + 0.001
+        node.on_robot_state(_make_nonrt_state())
+
+        assert len(published) == 2
+        assert published[1].grip_state == GripperState.GRIP_HOLDING
+        assert published[1].grip_last_cmd == GripperState.CMD_CLOSE
+        assert published[1].grip_pos == pytest.approx(35.0)
+    finally:
+        node.destroy_node()
+
+
+def test_on_robot_state_throttles_joint_and_robot_state_at_20hz(monkeypatch):
+    """MIRROR_PERIOD_S 이내 연속 샘플은 억제되고 주기 경과 후 다시 함께 발행된다."""
+    clock = {'t': 100.0}
+    monkeypatch.setattr(hmi_bridge_mod.time, 'monotonic', lambda: clock['t'])
+    node = HmiBridgeNode(scene_publish_period_s=60.0)
+    joint_pub: list[JointState] = []
+    robot_pub: list[RobotState] = []
+    node._joint_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(joint_pub.append)},
+    )()
+    node._robot_state_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(robot_pub.append)},
+    )()
+    try:
+        node.on_robot_state(_make_nonrt_state())
+        clock['t'] += MIRROR_PERIOD_S * 0.5
+        node.on_robot_state(_make_nonrt_state())
+        assert len(joint_pub) == 1
+        assert len(robot_pub) == 1
+
+        clock['t'] += MIRROR_PERIOD_S * 0.6
+        node.on_robot_state(_make_nonrt_state())
+        assert len(joint_pub) == 2
+        assert len(robot_pub) == 2
+    finally:
+        node.destroy_node()
+
+
+def test_on_robot_state_suppresses_robot_state_on_reconnect_flag():
+    """연결 끊김 프레임(reconnect_flag != 0)은 robot_state도 발행하지 않는다."""
+    node = HmiBridgeNode(scene_publish_period_s=60.0)
+    joint_pub: list[JointState] = []
+    robot_pub: list[RobotState] = []
+    node._joint_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(joint_pub.append)},
+    )()
+    node._robot_state_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(robot_pub.append)},
+    )()
+    try:
+        node.on_robot_state(_make_nonrt_state(reconnect_flag=1))
+        assert joint_pub == []
+        assert robot_pub == []
+    finally:
+        node.destroy_node()
+
+
+def test_task_status_and_task_target_relay_to_hmi_topics():
+    """유효한 task/status와 task/target이 hmi/task_status·hmi/target으로 중계된다."""
+    node = HmiBridgeNode(scene_publish_period_s=60.0)
+    relayed_status: list[TaskStatus] = []
+    relayed_target: list[TaskTarget] = []
+    node._task_status_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(relayed_status.append)},
+    )()
+    node._target_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(relayed_target.append)},
+    )()
+    try:
+        status_msg = _make_task_status(
+            mission_id=7,
+            step=TaskStatus.STEP_APPROACH,
+            event=TaskStatus.EV_PROGRESS,
+            placed_colors=['RED'],
+            placed_marker_ids=[3],
+        )
+        node.on_task_status(status_msg)
+        # placed 배열 길이가 불일치하는 잘못된 샘플은 중계하지 않는다.
+        node.on_task_status(
+            _make_task_status(
+                mission_id=8,
+                placed_colors=['RED', 'BLUE'],
+                placed_marker_ids=[1],
+            )
+        )
+        assert relayed_status == [status_msg]
+
+        target_msg = TaskTarget(
+            mission_id=7,
+            step=TaskStatus.STEP_APPROACH,
+            mode=TaskTarget.MODE_J,
+            x=150.0,
+            y=-200.0,
+            z=120.0,
+            rz=30.0,
+            active=True,
+            stamp=Time(sec=10, nanosec=20),
+        )
+        node.on_task_target(target_msg)
+        assert relayed_target == [target_msg]
+        assert node._robot_state_pub.topic_name == _fr5_name(HMI_ROBOT_STATE_TOPIC)
+        assert node._gripper_state_sub.topic_name == _fr5_name('control/gripper_state')
+        assert node._task_target_sub.topic_name == _fr5_name(TASK_TARGET_TOPIC)
+        assert HMI_TASK_STATUS_TOPIC == 'hmi/task_status'
+        assert HMI_TARGET_TOPIC == 'hmi/target'
+    finally:
+        node.destroy_node()
+
+
+def test_invalid_robot_state_fields_still_publish_joint_states_and_recover(monkeypatch):
+    """관절이 정상이면 TCP NaN 시 joint_states만 발행되고, 정상 복구 후 둘 다 발행된다."""
+    clock = {'t': 10.0}
+    monkeypatch.setattr(hmi_bridge_mod.time, 'monotonic', lambda: clock['t'])
+    node = HmiBridgeNode(scene_publish_period_s=60.0)
+    joint_pub: list[JointState] = []
+    robot_pub: list[RobotState] = []
+    node._joint_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(joint_pub.append)},
+    )()
+    node._robot_state_pub = type(
+        'SpyPub',
+        (),
+        {'publish': staticmethod(robot_pub.append)},
+    )()
+    try:
+        bad_tcp_nrt = _make_nonrt_state()
+        bad_tcp_nrt.cart_x_cur_pos = math.nan
+        node.on_robot_state(bad_tcp_nrt)
+
+        assert len(joint_pub) == 1
+        assert len(robot_pub) == 0
+
+        clock['t'] += MIRROR_PERIOD_S + 0.001
+        node.on_robot_state(_make_nonrt_state())
+
+        assert len(joint_pub) == 2
+        assert len(robot_pub) == 1
+    finally:
+        node.destroy_node()

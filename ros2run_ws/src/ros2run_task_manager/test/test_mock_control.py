@@ -7,10 +7,18 @@ from typing import Any, Optional
 
 import pytest
 import rclpy
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
 from rclpy.parameter import Parameter
+from ros2run_interfaces.msg import GripperState
 from ros2run_interfaces.srv import Gripper, MoveTo, Stop
 
-from ros2run_task_manager.mock_control_node import MockControlNode
+from ros2run_task_manager.mock_control_node import (
+    DEFAULT_NAMESPACE,
+    GRIPPER_STATE_TOPIC,
+    LATCHED_QOS,
+    MockControlNode,
+)
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -123,4 +131,54 @@ def test_m3_gripper_close_with_empty_state():
         assert res.result_code == Gripper.Response.OK
         assert res.grip_state == Gripper.Response.GRIP_EMPTY
     finally:
+        node.destroy_node()
+
+
+def _spin_until(nodes, predicate, timeout_s: float = 2.0) -> bool:
+    """조건이 참이 되거나 제한 시간이 지날 때까지 노드를 스핀한다."""
+    executor = SingleThreadedExecutor()
+    for node in nodes:
+        executor.add_node(node)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            executor.spin_once(timeout_sec=0.02)
+        return bool(predicate())
+    finally:
+        executor.shutdown()
+
+
+def test_m4_gripper_state_publishes_holding_and_open():
+    """M4: CLOSE 시 GRIP_HOLDING, OPEN 시 GRIP_OPEN이 gripper_state로 발행된다."""
+    node = _make_node({'gripper_delay_s': 0.01, 'close_grip_state': 'HOLDING'})
+    sub_node = Node('test_mock_gripper_state_sub')
+    received: list[GripperState] = []
+    sub_node.create_subscription(
+        GripperState,
+        f'{DEFAULT_NAMESPACE}/{GRIPPER_STATE_TOPIC}',
+        received.append,
+        LATCHED_QOS,
+    )
+    try:
+        assert _spin_until([node, sub_node], lambda: len(received) >= 1)
+        assert received[0].grip_state == GripperState.GRIP_UNKNOWN
+        assert received[0].last_cmd == GripperState.CMD_NONE
+
+        close_res = node.on_gripper(Gripper.Request(cmd=Gripper.Request.CLOSE, pos=0.0))
+        assert close_res.result_code == Gripper.Response.OK
+        assert _spin_until([node, sub_node], lambda: len(received) >= 2)
+        assert received[-1].grip_state == GripperState.GRIP_HOLDING
+        assert received[-1].last_cmd == GripperState.CMD_CLOSE
+        assert received[-1].result_code == Gripper.Response.OK
+
+        open_res = node.on_gripper(Gripper.Request(cmd=Gripper.Request.OPEN, pos=0.0))
+        assert open_res.result_code == Gripper.Response.OK
+        assert _spin_until([node, sub_node], lambda: len(received) >= 3)
+        assert received[-1].grip_state == GripperState.GRIP_OPEN
+        assert received[-1].last_cmd == GripperState.CMD_OPEN
+        assert received[-1].result_code == Gripper.Response.OK
+    finally:
+        sub_node.destroy_node()
         node.destroy_node()
